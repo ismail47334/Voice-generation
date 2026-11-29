@@ -64,7 +64,7 @@ OUT_DIR = Path(env("OUT_DIR", "output"))
 
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus", ".webm"}
 MIME = {
-    ".mp3": "audio/mp3", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
     ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac",
     ".opus": "audio/opus", ".webm": "audio/webm",
 }
@@ -266,8 +266,9 @@ def upload_audio(client, path: Path):
     for _ in range(90):
         state = getattr(getattr(f, "state", None), "name", str(getattr(f, "state", "")))
         if state == "ACTIVE":
-            log(f"  file ACTIVE → {f.uri}")
-            return f, mime
+            real = getattr(f, "mime_type", None) or mime
+            log(f"  file ACTIVE → {f.uri}  ({real})")
+            return f, real
         if state == "FAILED":
             raise RuntimeError(f"file upload FAILED: {f}")
         time.sleep(2)
@@ -414,9 +415,19 @@ def config_variants(want_schema: bool):
     return v
 
 
+def audio_part(uri: str, mime: str | None):
+    """সার্ভার নিজেই ফাইলের mime জানে — তাই mime ছাড়াই আগে চেষ্টা"""
+    for kw in ({"file_uri": uri}, {"file_uri": uri, "mime_type": mime}):
+        try:
+            return types.Part.from_uri(**{k: v for k, v in kw.items() if v})
+        except Exception:
+            continue
+    return types.Part.from_uri(file_uri=uri)
+
+
 def call_model(client, model: str, uri: str, mime: str, prompt: str) -> list[dict]:
     contents = [types.Content(role="user", parts=[
-        types.Part.from_uri(file_uri=uri, mime_type=mime),
+        audio_part(uri, mime),
         types.Part(text=prompt),
     ])]
     last_err: Exception | None = None

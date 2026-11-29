@@ -52,6 +52,10 @@ def env(name: str, default: str | None = None) -> str | None:
     return str(v).strip()
 
 
+class QuotaError(RuntimeError):
+    """এই মডেলের ফ্রি-টিয়ার কোটা শেষ — রিট্রাই করে সময়/কোটা নষ্ট করবেন না"""
+
+
 MAX_WORDS = max(1, int(env("MAX_WORDS", "4")))
 CHUNK_SECONDS = float(env("CHUNK_SECONDS", "240"))
 MODEL_OVERRIDE = env("MODEL", "") or ""
@@ -225,34 +229,31 @@ def list_models(client) -> list[str]:
     return names
 
 
-def resolve_model(client) -> str:
+def resolve_models(client) -> list[str]:
+    """কোটা শেষ হলে যে ক্রমে পরের মডেল চেষ্টা করবে"""
     if MODEL_OVERRIDE:
-        log(f"model (override): {MODEL_OVERRIDE}")
-        return MODEL_OVERRIDE
+        chain = [x.strip() for x in MODEL_OVERRIDE.split(",") if x.strip()]
+        log(f"model (override): {', '.join(chain)}")
+        return chain
 
     names = list_models(client)
     log(f"available models: {len(names)}")
     usable = [n for n in names if not any(b in n.lower() for b in BAD_TOKENS)]
-    if usable:
-        log("usable: " + ", ".join(sorted(usable)[:30]))
 
+    chain: list[str] = []
     for pat in PREFERRED:
         rx = re.compile(pat + r"$")
         hits = [n for n in usable if rx.search(n)]
-        if hits:
-            hits.sort(key=lambda n: ("preview" in n or "exp" in n, len(n)))
-            log(f"model (auto): {hits[0]}   [pattern {pat}]")
-            return hits[0]
+        hits.sort(key=lambda n: ("preview" in n or "exp" in n, len(n)))
+        for h in hits:
+            if h not in chain:
+                chain.append(h)
+    if not chain:
+        chain = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
-    if usable:
-        hits = [n for n in usable if "flash" in n.lower()]
-        if hits:
-            hits.sort(key=len)
-            log(f"model (fallback flash): {hits[0]}")
-            return hits[0]
-
-    log("⚠️ flash-lite মডেল পাওয়া যায়নি — ডিফল্ট নাম দিয়ে চেষ্টা")
-    return "gemini-3.5-flash-lite"
+    chain = chain[:4]
+    log(f"model chain: {' → '.join(chain)}")
+    return chain
 
 
 # ─────────────────────────────────────────────────────────── upload
@@ -467,10 +468,14 @@ def call_model(client, model: str, uri: str, mime: str, prompt: str) -> list[dic
             last_err = RuntimeError("মডেল কোনো কিউ দেয়নি")
             log(f"  variant {n}: no cues, trying next ...")
         except Exception as e:
+            msg = str(e)
             last_err = e
-            log(f"  variant {n} failed: {type(e).__name__}: {str(e)[:200]}")
-            if "RESOURCE_EXHAUSTED" in str(e) or "429" in str(e):
-                time.sleep(8)
+            if any(m in msg for m in ("RESOURCE_EXHAUSTED", "429", "PERMISSION_DENIED",
+                                      "UNAUTHENTICATED", "API key not valid",
+                                      "quota", "Quota")):
+                # কোটা/অনুমতি — অন্য ভ্যারিয়েন্ট চেষ্টা করে কোটা নষ্ট করার মানে নেই
+                raise QuotaError(msg[:300]) from e
+            log(f"  variant {n} failed: {type(e).__name__}: {msg[:160]}")
     raise RuntimeError(f"model call failed: {last_err}")
 
 
@@ -717,6 +722,21 @@ def affine_fit(cues: list[dict], r0: float, r1: float) -> list[dict]:
     return cues
 
 
+def enforce_min_backward(cues: list[dict], duration: float, min_dur: float = 0.45) -> list[dict]:
+    """
+    শেষ কিউ থেকে পেছনে হেঁটে প্রতিটা কিউকে min_dur দাও।
+    জায়গা না থাকলে আগের কিউ থেকে ধার নেয় (ক্যাসকেড)।
+    """
+    end = duration
+    for i in range(len(cues) - 1, -1, -1):
+        c = cues[i]
+        c["end"] = min(c["end"], end)
+        if c["end"] - c["start"] < min_dur:
+            c["start"] = max(0.0, c["end"] - min_dur)
+        end = c["start"] - 0.01
+    return cues
+
+
 def merge_tiny(cues: list[dict], maxw: int, min_dur: float = 0.35) -> list[dict]:
     """০.৩৫ সেকেন্ডের কম কিউ — সম্ভব হলে প্রতিবেশীর সাথে জোড়া লাগাও"""
     changed = True
@@ -856,7 +876,8 @@ def main() -> int:
     else:
         log("script    : নেই → TRANSCRIBE mode")
 
-    model = resolve_model(client)
+    models = resolve_models(client)
+    model = models[0]
 
     sp_start, sp_end = speech_bounds(audio, duration)
     log(f"speech    : {sp_start:.2f}s → {sp_end:.2f}s")
@@ -868,6 +889,7 @@ def main() -> int:
     tmp.mkdir(exist_ok=True)
 
     all_cues: list[dict] = []
+    chunk_covs: list[float] = []
     used_mode = ("align" if (script and ALIGN_MODE != "transcribe") else "transcribe")
     used_mode += f"/{len(chunks)}chunk"
 
@@ -889,9 +911,26 @@ def main() -> int:
         else:
             prompt = prompt_transcribe(d, MAX_WORDS, None)
 
-        cues = call_model(client, model, f.uri, mime, prompt)
+        cues = None
+        for mi, mname in enumerate(models):
+            try:
+                cues = call_model(client, mname, f.uri, mime, prompt)
+                if mi > 0:
+                    log(f"  ↪ ব্যবহার করছি: {mname}")
+                model = mname
+                models = [mname] + [m for m in models if m != mname]  # পরের চাঙ্কেও এটাই
+                break
+            except QuotaError as qe:
+                log(f"  ⚠️ {mname}: কোটা শেষ — পরের মডেল")
+                if mi == len(models) - 1:
+                    raise SystemExit(f"❌ সব মডেলের ফ্রি কোটা শেষ ({mname}): {qe}")
+                continue
+        if cues is None:
+            raise SystemExit("❌ কোনো মডেল থেকে ফল আসেনি")
         if cues:
             before = cues[-1]["end"] - cues[0]["start"]
+            if (le - ls) > 0.3:
+                chunk_covs.append(min(1.0, before / (le - ls)))
             cues = affine_fit(cues, ls, le)
             after = cues[-1]["end"] - cues[0]["start"]
             log(f"  span: model {before:.1f}s → speech {after:.1f}s")
@@ -941,8 +980,10 @@ def main() -> int:
     log(f"raw       : coverage {coverage*100:.1f}%  text-order {order_ratio*100:.1f}%  "
         f"words {raw_words}")
     problems = []
-    if coverage < 0.80:
-        problems.append(f"টাইমস্ট্যাম্প শুধু {coverage*100:.0f}% কভার করছে (কথার {span:.0f}s এর মধ্যে)")
+    raw_cov = min(chunk_covs) if chunk_covs else 1.0
+    log(f"model span : {raw_cov*100:.0f}% (মডেলের কাঁচা টাইমিং কতটা জুড়েছিল)")
+    if raw_cov < 0.45:
+        problems.append(f"মডেলের টাইমিং খুব সংকুচিত ({raw_cov*100:.0f}%) — ফল বিশ্বাসযোগ্য নয়")
     if script:
         sw = len(script.split())
         if sw and not (0.85 <= raw_words / sw <= 1.25):
@@ -976,6 +1017,7 @@ def main() -> int:
             final.append({"start": round(st, 3), "end": round(en, 3), "text": c["text"].strip()})
     cleaned = fix_overlaps(final)
     cleaned = widen_short(cleaned, 0.45, duration)
+    cleaned = enforce_min_backward(cleaned, duration, 0.45)
     cleaned = merge_tiny(cleaned, MAX_WORDS, 0.35)
     cleaned = fix_overlaps(cleaned)
     for c in cleaned:
@@ -1024,6 +1066,7 @@ def main() -> int:
             rep.append(f"max gap        : {max(gaps):.2f}s")
     rep.append(f"calibration    : {calib}")
     rep.append(f"snapped        : {snapped}  (টেক্সট স্ক্রিপ্ট থেকে লক করা)")
+    rep.append(f"model span     : {raw_cov*100:.0f}%  (কাঁচা টাইমিং; ১০০% এর কম হলে টেনে ঠিক করা হয়েছে)")
     rep.append(f"coverage       : {coverage*100:.1f}%  (কথার কতটা জুড়ে আছে)")
     rep.append(f"text order     : {order_ratio*100:.1f}%  (স্ক্রিপ্টের সাথে মিল)")
     rep.append("")

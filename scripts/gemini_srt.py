@@ -204,7 +204,7 @@ BAD_TOKENS = ("tts", "image", "imagen", "embedding", "veo", "aqa", "live",
               "native-audio", "robotics", "computer-use")
 
 PREFERRED = [
-    r"gemini-3\.8-flash",
+    r"gemini-3\.5-flash",
     r"gemini-3\.[0-9]+-flash",
     r"gemini-[0-9.]+-flash",
     r"gemini-3\.5-flash-lite",
@@ -700,22 +700,20 @@ def calibrate(cues: list[dict], sp_start: float, sp_end: float):
     return cues, info
 
 
-def fit_chunk(cues: list[dict], lo: float, hi: float, min_cov: float = 0.88) -> list[dict]:
-    """চাঙ্কের ভেতরে মডেলের কিউ ছোট অংশে জমে গেলে পুরো চাঙ্ক জুড়ে টেনে দাও"""
+def affine_fit(cues: list[dict], r0: float, r1: float) -> list[dict]:
+    """
+    মডেলের কিউগুলোর স্প্যান → আসল কথার স্প্যানে আফাইন ম্যাপ।
+    এতে চাঙ্কের ভেতরে বড় ফাঁক (কথা বাদ পড়া) আর থাকে না।
+    """
     if len(cues) < 1:
         return cues
-    first, last = cues[0]["start"], cues[-1]["end"]
-    span_model = last - first
-    span_real = hi - lo
-    if span_model <= 0.2 or span_real <= 0.2:
+    m0, m1 = cues[0]["start"], cues[-1]["end"]
+    if (m1 - m0) < 0.3 or (r1 - r0) < 0.3:
         return cues
-    cov = span_model / span_real
-    if cov >= min_cov:
-        return cues
-    scale = span_real / span_model
+    scale = (r1 - r0) / (m1 - m0)
     for c in cues:
-        c["start"] = lo + (c["start"] - first) * scale
-        c["end"] = lo + (c["end"] - first) * scale
+        c["start"] = r0 + (c["start"] - m0) * scale
+        c["end"] = r0 + (c["end"] - m0) * scale
     return cues
 
 
@@ -880,7 +878,8 @@ def main() -> int:
             src = tmp / f"chunk{idx:02d}.mp3"
             cut_chunk(audio, c0, c1, src)
         d = ffprobe_duration(src) or (c1 - c0)
-        log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s)")
+        ls, le = speech_bounds(src, d)
+        log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s, কথা {ls:.1f}-{le:.1f})")
 
         f, mime = upload_audio(client, src)
         want_align = bool(script) and ALIGN_MODE != "transcribe"
@@ -891,12 +890,11 @@ def main() -> int:
             prompt = prompt_transcribe(d, MAX_WORDS, None)
 
         cues = call_model(client, model, f.uri, mime, prompt)
-        if len(chunks) > 1:
-            before = (cues[-1]["end"] - cues[0]["start"]) if cues else 0.0
-            cues = fit_chunk(cues, 0.0, d)
-            after = (cues[-1]["end"] - cues[0]["start"]) if cues else 0.0
-            if abs(after - before) > 0.3:
-                log(f"  stretch: {before:.1f}s → {after:.1f}s (চাঙ্ক {d:.1f}s)")
+        if cues:
+            before = cues[-1]["end"] - cues[0]["start"]
+            cues = affine_fit(cues, ls, le)
+            after = cues[-1]["end"] - cues[0]["start"]
+            log(f"  span: model {before:.1f}s → speech {after:.1f}s")
         log(f"  → {len(cues)} cues")
 
         for c in cues:

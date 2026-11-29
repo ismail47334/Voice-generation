@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Gemini SRT Generator
+====================
+অডিও (voice) আপলোড করে Gemini Flash-Lite দিয়ে হুবহু টাইমস্ট্যাম্পসহ SRT বানায়।
+প্রতিটি ক্যাপশন লাইনে সর্বোচ্চ ৩–৪ শব্দ।
+
+দুইটা মোড:
+  1. ALIGN  — স্ক্রিপ্ট ফাইল (ground truth) থাকলে: স্ক্রিপ্টের শব্দগুলোকে অডিওতে বসায়
+              (শব্দ বানান/ক্রম ১০০% স্ক্রিপ্টের মতো থাকে)
+  2. TRANSCRIBE — স্ক্রিপ্ট না থাকলে: যা শোনে তাই লেখে
+
+ইনপুট (env):
+  GEMINI_API_KEY   (আবশ্যক)
+  AUDIO_PATH       ডিফল্ট input/voice.mp3
+  AUDIO_URL        থাকলে সরাসরি ডাউনলোড (AUDIO_PATH এর বদলে)
+  TRANSCRIPT_PATH  ডিফল্ট input/script.txt (না থাকলে transcription mode)
+  MAX_WORDS        ডিফল্ট 4  (প্রতি লাইনে সর্বোচ্চ শব্দ)
+  MODEL            খালি = অটো (flash-lite খুঁজে নেয়)
+  CHUNK_SECONDS    ডিফল্ট 240 (লম্বা অডিও ভাগ করা হবে; 0 = ভাগ নয়)
+  CALIBRATE        ডিফল্ট 1  (শেষ কিউ অডিওর শেষ কথার সাথে মিলিয়ে টানানো)
+  OUT_NAME         ডিফল্ট voice  -> output/voice.srt
+
+আউটপুট:
+  output/<name>.srt          ← মূল ফল
+  output/<name>.cues.json    ← কাঁচা কিউ (debug/পরে কাজে লাগবে)
+  output/<name>.report.txt   ← গুণমান রিপোর্ট
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from google import genai
+from google.genai import types
+
+
+# ─────────────────────────────────────────────────────────── config
+def env(name: str, default: str | None = None) -> str | None:
+    v = os.environ.get(name)
+    if v is None or str(v).strip() == "":
+        return default
+    return str(v).strip()
+
+
+MAX_WORDS = max(1, int(env("MAX_WORDS", "4")))
+CHUNK_SECONDS = float(env("CHUNK_SECONDS", "240"))
+MODEL_OVERRIDE = env("MODEL", "") or ""
+AUDIO_PATH = env("AUDIO_PATH", "input/voice.mp3")
+AUDIO_URL = env("AUDIO_URL", "") or ""
+TRANSCRIPT_PATH = env("TRANSCRIPT_PATH", "input/script.txt")
+CALIBRATE = (env("CALIBRATE", "1") or "1").lower() not in ("0", "false", "no")
+OUT_NAME = env("OUT_NAME", "voice")
+OUT_DIR = Path(env("OUT_DIR", "output"))
+
+AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus", ".webm"}
+MIME = {
+    ".mp3": "audio/mp3", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac",
+    ".opus": "audio/opus", ".webm": "audio/webm",
+}
+
+
+def log(*a) -> None:
+    print(*a, flush=True)
+
+
+# ─────────────────────────────────────────────────────────── ffmpeg utils
+def ffprobe_duration(path: Path) -> float:
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        return float(p.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def detect_silences(path: Path, noise: str = "-35dB", dur: str = "0.35"):
+    """[(silence_start, silence_end|None), ...]"""
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-af", f"silencedetect=noise={noise}:d={dur}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=600,
+        )
+        txt = p.stderr
+    except Exception as e:
+        log("silencedetect failed:", e)
+        return []
+    starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[0-9.]+)", txt)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", txt)]
+    out = []
+    for i, s in enumerate(starts):
+        e = ends[i] if i < len(ends) else None
+        out.append((max(0.0, s), e))
+    return out
+
+
+def speech_bounds(path: Path, duration: float):
+    """আসল কথার শুরু/শেষ (আগে-পরে নীরবতা বাদ দিয়ে)"""
+    sil = detect_silences(path)
+    start, end = 0.0, duration
+    if sil:
+        s0, e0 = sil[0]
+        if s0 <= 0.08 and e0 is not None and e0 < duration * 0.5:
+            start = e0
+        for s, e in reversed(sil):
+            if e is None or e >= duration - 0.08:
+                if s > start + 1.0:
+                    end = s
+                break
+    return start, max(start + 0.5, end)
+
+
+def cut_chunk(src: Path, start: float, end: float, out: Path) -> None:
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error",
+         "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(src),
+         "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "64k", str(out)],
+        check=True, capture_output=True,
+    )
+
+
+def maybe_shrink(path: Path) -> Path:
+    """বড় ফাইল হলে ছোট mp3 বানায় (আপলোড দ্রুত হয়)"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return path
+    if size <= 15_000_000:
+        return path
+    small = path.with_name(path.stem + "_small.mp3")
+    log(f"audio {size/1e6:.1f} MB → transcoding to 64k mono ...")
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(path),
+         "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "64k", str(small)],
+        check=True, capture_output=True,
+    )
+    return small
+
+
+# ─────────────────────────────────────────────────────────── inputs
+def resolve_audio() -> Path:
+    if AUDIO_URL:
+        Path("input").mkdir(parents=True, exist_ok=True)
+        suffix = Path(AUDIO_URL.split("?")[0]).suffix or ".mp3"
+        dest = Path("input") / f"downloaded{suffix}"
+        log("downloading:", AUDIO_URL)
+        urllib.request.urlretrieve(AUDIO_URL, dest)
+        return dest
+
+    p = Path(AUDIO_PATH)
+    if p.exists():
+        return p
+
+    cands = sorted(x for x in Path("input").glob("*") if x.suffix.lower() in AUDIO_EXT)
+    if cands:
+        log(f"{AUDIO_PATH} নেই → ব্যবহার করছি: {cands[0]}")
+        return cands[0]
+    raise SystemExit(f"❌ অডিও পাওয়া যায়নি: {AUDIO_PATH}")
+
+
+def load_script(path: str) -> str | None:
+    """স্ক্রিপ্ট ফাইল → পরিষ্কার এক লাইন টেক্সট (হেডার/ব্লক-লেবেল বাদ)"""
+    p = Path(path)
+    if not p.exists():
+        return None
+    keep: list[str] = []
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        # [কথক (male): ...] ধরনের ডিরেকশন হেডার
+        if s.startswith("[") and s.endswith("]"):
+            continue
+        # "০১ · কথক" / "01. Speaker" ব্লক-লেবেল
+        if re.match(r"^[\d০-৯]+\s*[·\.\)]\s*\S{1,24}$", s):
+            continue
+        # লাইনের শুরুতে নম্বর
+        s = re.sub(r"^[\d০-৯]+\s*[·\.\)]\s*", "", s).strip()
+        if s:
+            keep.append(s)
+    txt = re.sub(r"\s+", " ", " ".join(keep)).strip()
+    return txt or None
+
+
+# ─────────────────────────────────────────────────────────── model pick
+BAD_TOKENS = ("tts", "image", "imagen", "embedding", "veo", "aqa", "live",
+              "native-audio", "robotics", "computer-use")
+
+PREFERRED = [
+    r"gemini-3\.5-flash-lite",
+    r"gemini-3\.5-flash-lite(-[0-9a-z\-]+)?",
+    r"gemini-3\.[0-9]+-flash-lite(-[0-9a-z\-]+)?",
+    r"gemini-[0-9.]+-flash-lite(-[0-9a-z\-]+)?",
+    r"gemini-3\.5-flash",
+    r"gemini-3\.[0-9]+-flash(-[0-9a-z\-]+)?",
+    r"gemini-[0-9.]+-flash(-[0-9a-z\-]+)?",
+]
+
+
+def list_models(client) -> list[str]:
+    names: list[str] = []
+    try:
+        for m in client.models.list():
+            n = (getattr(m, "name", "") or "").split("/")[-1]
+            if n:
+                names.append(n)
+    except Exception as e:
+        log("⚠️ model list failed:", e)
+    return names
+
+
+def resolve_model(client) -> str:
+    if MODEL_OVERRIDE:
+        log(f"model (override): {MODEL_OVERRIDE}")
+        return MODEL_OVERRIDE
+
+    names = list_models(client)
+    log(f"available models: {len(names)}")
+    usable = [n for n in names if not any(b in n.lower() for b in BAD_TOKENS)]
+    if usable:
+        log("usable: " + ", ".join(sorted(usable)[:30]))
+
+    for pat in PREFERRED:
+        rx = re.compile(pat + r"$")
+        hits = [n for n in usable if rx.search(n)]
+        if hits:
+            hits.sort(key=lambda n: ("preview" in n or "exp" in n, len(n)))
+            log(f"model (auto): {hits[0]}   [pattern {pat}]")
+            return hits[0]
+
+    if usable:
+        hits = [n for n in usable if "flash" in n.lower()]
+        if hits:
+            hits.sort(key=len)
+            log(f"model (fallback flash): {hits[0]}")
+            return hits[0]
+
+    log("⚠️ flash-lite মডেল পাওয়া যায়নি — ডিফল্ট নাম দিয়ে চেষ্টা")
+    return "gemini-3.5-flash-lite"
+
+
+# ─────────────────────────────────────────────────────────── upload
+def upload_audio(client, path: Path):
+    mime = MIME.get(path.suffix.lower(), "audio/mp3")
+    log(f"uploading {path.name} ({path.stat().st_size/1e6:.2f} MB, {mime}) ...")
+    try:
+        f = client.files.upload(file=str(path))
+    except Exception:
+        f = client.files.upload(file=str(path), config=types.UploadFileConfig(mime_type=mime))
+
+    name = getattr(f, "name", None)
+    for _ in range(90):
+        state = getattr(getattr(f, "state", None), "name", str(getattr(f, "state", "")))
+        if state == "ACTIVE":
+            log(f"  file ACTIVE → {f.uri}")
+            return f, mime
+        if state == "FAILED":
+            raise RuntimeError(f"file upload FAILED: {f}")
+        time.sleep(2)
+        f = client.files.get(name=name)
+    raise RuntimeError("file upload timed out")
+
+
+# ─────────────────────────────────────────────────────────── prompts
+SYSTEM = (
+    "You are a meticulous Bengali (Bangla) audio alignment and transcription engine. "
+    "You never invent, add or remove words. You output only valid JSON."
+)
+
+CUES_SCHEMA = types.Schema(
+    type=types.Type.OBJECT,
+    properties={
+        "cues": types.Schema(
+            type=types.Type.ARRAY,
+            items=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "start": types.Schema(type=types.Type.NUMBER),
+                    "end": types.Schema(type=types.Type.NUMBER),
+                    "text": types.Schema(type=types.Type.STRING),
+                },
+                required=["start", "end", "text"],
+            ),
+        )
+    },
+    required=["cues"],
+)
+
+COMMON_RULES = """RULES
+1. Each cue holds at most {maxw} words (aim for 3, never more than {maxw}).
+   Split at natural pauses and right after punctuation (। , ? ! … — ;).
+   Never split inside a word.
+2. "start" = the second the FIRST word of the cue begins.
+   "end"   = the second its LAST word finishes.
+   - seconds from the beginning of THIS audio, 2 decimals
+   - cues must never overlap: every start >= the previous end
+   - the first cue starts at the first spoken word
+   - the last cue ends at the last spoken word
+   - no cue longer than 6 seconds
+3. "text" must contain ONLY the spoken words. No cue numbers, no speaker names,
+   no bracketed labels, no scene numbers, no quotation marks around the cue.
+4. Keep Bengali spelling exactly as spoken. English words stay in Latin script.
+5. Output JSON only, exactly this shape (no markdown, no commentary):
+{{"cues":[{{"start":0.00,"end":1.40,"text":"প্রথম কয়েকটা শব্দ"}}]}}
+"""
+
+
+def prompt_align(script_text: str, dur: float, maxw: int, partial: bool) -> str:
+    extra = ""
+    if partial:
+        extra = (
+            "\nNOTE: this audio is ONE SEGMENT of a longer recording. Some words of the script "
+            "below are NOT audible in this clip — align only the words you actually hear, in order.\n"
+        )
+    return f"""TASK
+You get ONE audio clip of Bengali narration plus the EXACT script that was spoken.
+Put that script on the audio timeline as caption cues.
+
+AUDIO LENGTH: {dur:.2f} seconds.
+{extra}
+THE SCRIPT (spoken in this exact order):
+\"\"\"
+{script_text}
+\"\"\"
+
+{COMMON_RULES.format(maxw=maxw)}
+
+EXTRA RULE (most important): use ONLY the words of the script above. Do not fix, reword
+or reorder anything. Every audible word of the script must appear in exactly one cue.
+"""
+
+
+def prompt_transcribe(dur: float, maxw: int, reference: str | None) -> str:
+    ref = ""
+    if reference:
+        ref = (
+            "\nREFERENCE SCRIPT (for correct spelling only — do NOT copy words you cannot hear):\n"
+            f"\"\"\"{reference}\"\"\"\n"
+        )
+    return f"""TASK
+Transcribe this Bengali narration audio with exact word-level timestamps as caption cues.
+
+AUDIO LENGTH: {dur:.2f} seconds.
+{ref}
+{COMMON_RULES.format(maxw=maxw)}
+
+EXTRA RULE: transcribe word for word what is actually audible. Do not summarise,
+do not skip sentences, do not add anything that is not spoken.
+"""
+
+
+# ─────────────────────────────────────────────────────────── model call
+def parse_cues(text: str | None) -> list[dict]:
+    if not text:
+        return []
+    t = text.strip()
+    t = re.sub(r"^```(?:json)?", "", t).strip()
+    t = re.sub(r"```$", "", t).strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i == -1 or j == -1 or j <= i:
+        return []
+    try:
+        data = json.loads(t[i:j + 1])
+    except Exception:
+        return []
+
+    raw = None
+    if isinstance(data, dict):
+        raw = data.get("cues") or data.get("captions") or data.get("segments")
+    if raw is None and isinstance(data, list):
+        raw = data
+    if not isinstance(raw, list):
+        return []
+
+    out = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        try:
+            s = float(c.get("start"))
+            e = float(c.get("end"))
+        except (TypeError, ValueError):
+            continue
+        txt = str(c.get("text", "") or "").strip()
+        txt = txt.strip('"').strip()
+        if txt:
+            out.append({"start": s, "end": e, "text": txt})
+    return out
+
+
+def config_variants(want_schema: bool):
+    base = dict(max_output_tokens=65536, response_mime_type="application/json",
+                system_instruction=SYSTEM)
+    v = []
+    if want_schema:
+        v.append(dict(base, response_schema=CUES_SCHEMA, temperature=0.0))
+    v.append(dict(base, temperature=0.0))
+    v.append(dict(base))
+    v.append(dict(system_instruction=SYSTEM, response_mime_type="text/plain"))
+    return v
+
+
+def call_model(client, model: str, uri: str, mime: str, prompt: str) -> list[dict]:
+    contents = [types.Content(role="user", parts=[
+        types.Part.from_uri(file_uri=uri, mime_type=mime),
+        types.Part(text=prompt),
+    ])]
+    last_err: Exception | None = None
+    for n, kw in enumerate(config_variants(True), 1):
+        try:
+            cfg = types.GenerateContentConfig(**kw)
+        except Exception as e:
+            last_err = e
+            continue
+        try:
+            resp = client.models.generate_content(model=model, contents=contents, config=cfg)
+            text = getattr(resp, "text", None)
+            if not text:
+                chunks = []
+                for c in (getattr(resp, "candidates", None) or []):
+                    for p in (getattr(getattr(c, "content", None), "parts", None) or []):
+                        chunks.append(getattr(p, "text", "") or "")
+                text = "".join(chunks)
+            cues = parse_cues(text)
+            if cues:
+                return cues
+            last_err = RuntimeError("মডেল কোনো কিউ দেয়নি")
+            log(f"  variant {n}: no cues, trying next ...")
+        except Exception as e:
+            last_err = e
+            log(f"  variant {n} failed: {type(e).__name__}: {str(e)[:200]}")
+            if "RESOURCE_EXHAUSTED" in str(e) or "429" in str(e):
+                time.sleep(8)
+    raise RuntimeError(f"model call failed: {last_err}")
+
+
+# ─────────────────────────────────────────────────────────── cue shaping
+def fix_overlaps(cues: list[dict]) -> list[dict]:
+    for i in range(len(cues) - 1):
+        a, b = cues[i], cues[i + 1]
+        if a["end"] > b["start"]:
+            mid = (a["end"] + b["start"]) / 2
+            a["end"] = max(a["start"] + 0.10, mid)
+            b["start"] = min(b["end"] - 0.10, mid)
+    return cues
+
+
+def split_long(cues: list[dict], maxw: int) -> list[dict]:
+    out: list[dict] = []
+    for c in cues:
+        words = c["text"].split()
+        n = len(words)
+        if n <= maxw:
+            out.append(c)
+            continue
+        k = math.ceil(n / maxw)
+        base, rem = divmod(n, k)
+        groups, idx = [], 0
+        for gi in range(k):
+            size = base + (1 if gi < rem else 0)
+            groups.append(words[idx:idx + size])
+            idx += size
+        # শূন্য-শব্দের গ্রুপ বাদ
+        groups = [g for g in groups if g]
+        weights = [max(1, len(" ".join(g))) for g in groups]
+        total = sum(weights)
+        dur = max(0.45, c["end"] - c["start"])
+        t = c["start"]
+        for g, w in zip(groups, weights):
+            d = max(0.30, dur * (w / total))
+            e = min(c["end"], t + d)
+            if e <= t:
+                e = t + 0.25
+            out.append({"start": round(t, 3), "end": round(e, 3), "text": " ".join(g)})
+            t = e
+    return out
+
+
+def merge_short(cues: list[dict], maxw: int, min_dur: float = 0.50) -> list[dict]:
+    if len(cues) < 2:
+        return cues
+    out = [dict(c) for c in cues]
+    i = 0
+    while i < len(out) - 1:
+        a, b = out[i], out[i + 1]
+        joined = f'{a["text"]} {b["text"]}'
+        if (a["end"] - a["start"] < min_dur
+                and len(joined.split()) <= maxw
+                and b["start"] - a["end"] < 0.45):
+            a["end"] = b["end"]
+            a["text"] = joined
+            out.pop(i + 1)
+            continue
+        i += 1
+    return out
+
+
+def calibrate(cues: list[dict], sp_start: float, sp_end: float):
+    """শেষ কিউ যেন অডিওর শেষ কথায় শেষ হয় — ক্রমিক ড্রিফট ঠিক করে"""
+    info = {"applied": False}
+    if not cues:
+        return cues, info
+    first, last = cues[0]["start"], cues[-1]["end"]
+    shift = sp_start - first if abs(first - sp_start) > 0.25 else 0.0
+
+    span_model = (last + shift) - sp_start
+    span_real = sp_end - sp_start
+    scale = 1.0
+    if span_model > 0.5 and span_real > 0.5:
+        r = span_real / span_model
+        if 0.85 <= r <= 1.18 and abs(r - 1.0) > 0.02:
+            scale = r
+
+    if shift == 0.0 and scale == 1.0:
+        return cues, info
+
+    for c in cues:
+        c["start"] = sp_start + (c["start"] + shift - sp_start) * scale
+        c["end"] = sp_start + (c["end"] + shift - sp_start) * scale
+    info = {"applied": True, "shift": round(shift, 3), "scale": round(scale, 4)}
+    return cues, info
+
+
+def fmt_ts(t: float) -> str:
+    ms = int(round(max(0.0, t) * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def write_srt(cues: list[dict], path: Path) -> None:
+    lines = []
+    for i, c in enumerate(cues, 1):
+        lines.append(str(i))
+        lines.append(f"{fmt_ts(c['start'])} --> {fmt_ts(c['end'])}")
+        lines.append(c["text"])
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+# ─────────────────────────────────────────────────────────── chunking
+def plan_chunks(path: Path, duration: float) -> list[tuple[float, float]]:
+    if CHUNK_SECONDS <= 0 or duration <= CHUNK_SECONDS * 1.2:
+        return [(0.0, duration)]
+
+    n = int(math.ceil(duration / CHUNK_SECONDS))
+    sil = detect_silences(path)
+    mids = [(s + e) / 2 for s, e in sil if e is not None and (e - s) >= 0.15]
+
+    bounds = [0.0]
+    for k in range(1, n):
+        target = k * duration / n
+        cands = [m for m in mids if bounds[-1] + 20 < m < duration - 15]
+        bounds.append(min(cands, key=lambda m: abs(m - target)) if cands else target)
+    bounds.append(duration)
+
+    bounds = sorted({round(b, 2) for b in bounds})
+    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+
+def slice_script(script: str, c0: float, c1: float, duration: float) -> str:
+    w = script.split()
+    n = len(w)
+    if n < 5 or duration <= 0:
+        return script
+    pad = 0.12
+    i0 = int(max(0, (c0 / duration - pad) * n))
+    i1 = int(min(n, (c1 / duration + pad) * n))
+    return " ".join(w[i0:i1]) or script
+
+
+# ─────────────────────────────────────────────────────────── main
+def main() -> int:
+    api_key = env("GEMINI_API_KEY")
+    if not api_key:
+        raise SystemExit("❌ GEMINI_API_KEY নেই (repo secret দেখুন)")
+
+    client = genai.Client(api_key=api_key)
+
+    audio = resolve_audio()
+    audio = maybe_shrink(audio)
+    duration = ffprobe_duration(audio)
+    if duration <= 0:
+        raise SystemExit(f"❌ অডিও পড়া যাচ্ছে না: {audio}")
+    log(f"audio     : {audio}  ({duration:.2f}s)")
+
+    script = load_script(TRANSCRIPT_PATH)
+    if script:
+        log(f"script    : {len(script.split())} words → ALIGN mode")
+    else:
+        log("script    : নেই → TRANSCRIBE mode")
+
+    model = resolve_model(client)
+
+    sp_start, sp_end = speech_bounds(audio, duration)
+    log(f"speech    : {sp_start:.2f}s → {sp_end:.2f}s")
+
+    chunks = plan_chunks(audio, duration)
+    log(f"chunks    : {len(chunks)}")
+
+    tmp = Path("_chunks")
+    tmp.mkdir(exist_ok=True)
+
+    all_cues: list[dict] = []
+    used_mode = "align" if (script and len(chunks) == 1) else "transcribe"
+
+    for idx, (c0, c1) in enumerate(chunks, 1):
+        if len(chunks) == 1:
+            src = audio
+        else:
+            src = tmp / f"chunk{idx:02d}.mp3"
+            cut_chunk(audio, c0, c1, src)
+        d = ffprobe_duration(src) or (c1 - c0)
+        log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s)")
+
+        f, mime = upload_audio(client, src)
+        if script:
+            seg = script if len(chunks) == 1 else slice_script(script, c0, c1, duration)
+            prompt = prompt_align(seg, d, MAX_WORDS, partial=len(chunks) > 1)
+        else:
+            prompt = prompt_transcribe(d, MAX_WORDS, None)
+
+        cues = call_model(client, model, f.uri, mime, prompt)
+        log(f"  → {len(cues)} cues")
+
+        for c in cues:
+            c["start"] += c0
+            c["end"] += c0
+        all_cues.extend(cues)
+
+        try:
+            client.files.delete(name=f.name)
+        except Exception:
+            pass
+
+    if not all_cues:
+        raise SystemExit("❌ কোনো কিউ তৈরি হয়নি")
+
+    # ── শেপিং
+    all_cues.sort(key=lambda x: x["start"])
+    all_cues = fix_overlaps(all_cues)
+    all_cues = split_long(all_cues, MAX_WORDS)
+    all_cues = merge_short(all_cues, MAX_WORDS)
+    all_cues = fix_overlaps(all_cues)
+
+    calib = {"applied": False}
+    if CALIBRATE:
+        all_cues, calib = calibrate(all_cues, sp_start, sp_end)
+
+    cleaned = []
+    for c in all_cues:
+        s = max(0.0, min(c["start"], duration))
+        e = max(s + 0.15, min(c["end"], duration))
+        if e - s >= 0.12 and c["text"].strip():
+            cleaned.append({"start": round(s, 3), "end": round(e, 3), "text": c["text"].strip()})
+    cleaned = fix_overlaps(cleaned)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    srt_path = OUT_DIR / f"{OUT_NAME}.srt"
+    json_path = OUT_DIR / f"{OUT_NAME}.cues.json"
+    rep_path = OUT_DIR / f"{OUT_NAME}.report.txt"
+
+    write_srt(cleaned, srt_path)
+    json_path.write_text(
+        json.dumps({"audio": str(audio), "duration": duration, "model": model,
+                    "mode": used_mode, "chunks": len(chunks), "calibration": calib,
+                    "cues": cleaned}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    # ── রিপোর্ট
+    words = sum(len(c["text"].split()) for c in cleaned)
+    lens = [c["end"] - c["start"] for c in cleaned]
+    wpc = [len(c["text"].split()) for c in cleaned]
+    gaps = [cleaned[i + 1]["start"] - cleaned[i]["end"] for i in range(len(cleaned) - 1)]
+    over = [i + 1 for i, n in enumerate(wpc) if n > MAX_WORDS]
+    tiny = [i + 1 for i, d in enumerate(lens) if d < 0.35]
+    longc = [i + 1 for i, d in enumerate(lens) if d > 6.0]
+    biggap = [(i + 1, round(g, 2)) for i, g in enumerate(gaps) if g > 2.0]
+
+    rep = []
+    rep.append("=== SRT REPORT ===")
+    rep.append(f"model          : {model}")
+    rep.append(f"mode           : {used_mode}")
+    rep.append(f"chunks         : {len(chunks)}")
+    rep.append(f"audio          : {duration:.2f}s")
+    rep.append(f"speech window  : {sp_start:.2f}s → {sp_end:.2f}s")
+    rep.append(f"cues           : {len(cleaned)}")
+    rep.append(f"words          : {words}")
+    rep.append(f"max words/cue  : {MAX_WORDS}")
+    if cleaned:
+        rep.append(f"cue length     : min {min(lens):.2f} / avg {sum(lens)/len(lens):.2f} / max {max(lens):.2f} s")
+        rep.append(f"words per cue  : min {min(wpc)} / avg {sum(wpc)/len(wpc):.2f} / max {max(wpc)}")
+        rep.append(f"first cue      : {cleaned[0]['start']:.2f}s")
+        rep.append(f"last cue end   : {cleaned[-1]['end']:.2f}s")
+        if gaps:
+            rep.append(f"max gap        : {max(gaps):.2f}s")
+    rep.append(f"calibration    : {calib}")
+    rep.append("")
+    rep.append("=== WARNINGS ===")
+    rep.append(f"cues over {MAX_WORDS} words : {over[:12] if over else 'none ✓'}")
+    rep.append(f"cues under 0.35s     : {tiny[:12] if tiny else 'none ✓'}")
+    rep.append(f"cues over 6s         : {longc[:12] if longc else 'none ✓'}")
+    rep.append(f"gaps over 2s         : {biggap[:12] if biggap else 'none ✓'}")
+    rep.append("")
+    rep.append("=== SRT ===")
+    rep.append(srt_path.read_text(encoding="utf-8"))
+
+    report = "\n".join(rep)
+    rep_path.write_text(report, encoding="utf-8")
+    log("\n" + "\n".join(rep[:22]))
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("## SRT তৈরি হয়েছে\n\n```\n")
+            fh.write("\n".join(rep[:22]))
+            fh.write("\n```\n\n### প্রথম ২৫ লাইন\n\n```srt\n")
+            fh.write("\n".join(srt_path.read_text(encoding="utf-8").splitlines()[:25]))
+            fh.write("\n```\n")
+
+    log(f"\n✅ saved: {srt_path}  ({len(cleaned)} cues, {words} words)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

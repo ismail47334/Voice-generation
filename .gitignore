@@ -17,3 +17,8 @@ output/*.mp3
 # OS
 .DS_Store
 Thumbs.db
+
+# SRT workflow temp
+_chunks/
+input/downloaded.*
+input/*_small.mp3

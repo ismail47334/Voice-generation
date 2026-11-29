@@ -1,0 +1,106 @@
+name: Gemini SRT Generator (Flash Lite)
+
+# অডিও আপলোড করে হুবহু টাইমস্ট্যাম্পসহ SRT বানায় (প্রতি লাইনে ৩–৪ শব্দ)
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_path:
+        description: 'অডিও ফাইলের পাথ (mp3/wav/m4a/ogg/flac)'
+        default: 'input/voice.mp3'
+        required: false
+      audio_url:
+        description: 'সরাসরি অডিও URL (দিলে audio_path বাদ যাবে)'
+        default: ''
+        required: false
+      transcript_path:
+        description: 'হুবহু স্ক্রিপ্ট ফাইল (থাকলে ALIGN mode)'
+        default: 'input/script.txt'
+        required: false
+      max_words:
+        description: 'প্রতি লাইনে সর্বোচ্চ শব্দ (3 বা 4)'
+        default: '4'
+        required: false
+      model:
+        description: 'মডেল (খালি = অটো flash-lite)'
+        default: ''
+        required: false
+      chunk_seconds:
+        description: 'লম্বা অডিও ভাগ করার সেকেন্ড (0 = ভাগ নয়)'
+        default: '240'
+        required: false
+
+  push:
+    branches: [main]
+    paths:
+      - 'input/voice.*'
+      - 'input/script.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  srt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+
+      - name: Install Google GenAI
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U google-genai
+
+      - name: Show input
+        run: |
+          echo "--- input/ ---"
+          ls -la input || echo "input/ নেই"
+          A="${{ github.event.inputs.audio_path || 'input/voice.mp3' }}"
+          if [ -f "$A" ]; then
+            ffprobe -v error -show_entries format=duration,size,format_name -of default=nw=1 "$A"
+          fi
+          echo "--- script head ---"
+          head -3 input/script.txt 2>/dev/null || echo "script নেই (transcription mode)"
+
+      - name: Generate SRT
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AUDIO_PATH: ${{ github.event.inputs.audio_path || 'input/voice.mp3' }}
+          AUDIO_URL: ${{ github.event.inputs.audio_url }}
+          TRANSCRIPT_PATH: ${{ github.event.inputs.transcript_path || 'input/script.txt' }}
+          MAX_WORDS: ${{ github.event.inputs.max_words || '4' }}
+          MODEL: ${{ github.event.inputs.model }}
+          CHUNK_SECONDS: ${{ github.event.inputs.chunk_seconds || '240' }}
+          CALIBRATE: '1'
+        run: python scripts/gemini_srt.py
+
+      - name: SRT preview
+        if: always()
+        run: |
+          echo "--- output/ ---"
+          ls -la output || true
+          echo "--- first 40 lines ---"
+          head -40 output/voice.srt 2>/dev/null || echo "SRT নেই"
+
+      - name: Upload SRT artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srt-output
+          path: output/
+          if-no-files-found: warn

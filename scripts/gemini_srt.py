@@ -59,6 +59,8 @@ AUDIO_PATH = env("AUDIO_PATH", "input/voice.mp3")
 AUDIO_URL = env("AUDIO_URL", "") or ""
 TRANSCRIPT_PATH = env("TRANSCRIPT_PATH", "input/script.txt")
 CALIBRATE = (env("CALIBRATE", "1") or "1").lower() not in ("0", "false", "no")
+ALIGN_MODE = (env("ALIGN_MODE", "auto") or "auto").lower()   # auto|align|transcribe
+STRICT = (env("STRICT", "1") or "1").lower() not in ("0", "false", "no")
 OUT_NAME = env("OUT_NAME", "voice")
 OUT_DIR = Path(env("OUT_DIR", "output"))
 
@@ -628,7 +630,8 @@ def main() -> int:
     tmp.mkdir(exist_ok=True)
 
     all_cues: list[dict] = []
-    used_mode = "align" if (script and len(chunks) == 1) else "transcribe"
+    used_mode = ("align" if (script and ALIGN_MODE != "transcribe") else "transcribe")
+    used_mode += f"/{len(chunks)}chunk"
 
     for idx, (c0, c1) in enumerate(chunks, 1):
         if len(chunks) == 1:
@@ -640,7 +643,8 @@ def main() -> int:
         log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s)")
 
         f, mime = upload_audio(client, src)
-        if script:
+        want_align = bool(script) and ALIGN_MODE != "transcribe"
+        if want_align:
             seg = script if len(chunks) == 1 else slice_script(script, c0, c1, duration)
             prompt = prompt_align(seg, d, MAX_WORDS, partial=len(chunks) > 1)
         else:
@@ -680,6 +684,24 @@ def main() -> int:
         if e - s >= 0.12 and c["text"].strip():
             cleaned.append({"start": round(s, 3), "end": round(e, 3), "text": c["text"].strip()})
     cleaned = fix_overlaps(cleaned)
+
+    # ── গুণমান গেট: খারাপ টাইমস্ট্যাম্প হলে SRT লিখে চুপ করে যাবে না
+    span = max(0.1, sp_end - sp_start)
+    coverage = ((cleaned[-1]["end"] - cleaned[0]["start"]) / span) if cleaned else 0.0
+    order_ratio = 1.0
+    if script and cleaned:
+        from difflib import SequenceMatcher
+        joined = " ".join(c["text"] for c in cleaned)
+        order_ratio = SequenceMatcher(None, script, joined).ratio()
+    log(f"quality   : coverage {coverage*100:.1f}%  text-order {order_ratio*100:.1f}%")
+    problems = []
+    if coverage < 0.80:
+        problems.append(f"টাইমস্ট্যাম্প শুধু {coverage*100:.0f}% কভার করছে (কথার {span:.0f}s এর মধ্যে)")
+    if script and order_ratio < 0.80:
+        problems.append(f"লাইনের ক্রম/শব্দ স্ক্রিপ্টের সাথে {order_ratio*100:.0f}% মিলছে")
+    if problems and STRICT:
+        raise SystemExit("❌ গুণমান গেট ব্যর্থ:\n  - " + "\n  - ".join(problems)
+                         + "\n  (STRICT=0 দিলে জোর করে লিখবে)")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     srt_path = OUT_DIR / f"{OUT_NAME}.srt"
@@ -722,6 +744,8 @@ def main() -> int:
         if gaps:
             rep.append(f"max gap        : {max(gaps):.2f}s")
     rep.append(f"calibration    : {calib}")
+    rep.append(f"coverage       : {coverage*100:.1f}%  (কথার কতটা জুড়ে আছে)")
+    rep.append(f"text order     : {order_ratio*100:.1f}%  (স্ক্রিপ্টের সাথে মিল)")
     rep.append("")
     rep.append("=== WARNINGS ===")
     rep.append(f"cues over {MAX_WORDS} words : {over[:12] if over else 'none ✓'}")

@@ -61,6 +61,7 @@ TRANSCRIPT_PATH = env("TRANSCRIPT_PATH", "input/script.txt")
 CALIBRATE = (env("CALIBRATE", "1") or "1").lower() not in ("0", "false", "no")
 ALIGN_MODE = (env("ALIGN_MODE", "auto") or "auto").lower()   # auto|align|transcribe
 STRICT = (env("STRICT", "1") or "1").lower() not in ("0", "false", "no")
+THINKING_BUDGET = int(env("THINKING_BUDGET", "0"))   # 0 = ভাবা বন্ধ (দ্রুত)
 OUT_NAME = env("OUT_NAME", "voice")
 OUT_DIR = Path(env("OUT_DIR", "output"))
 
@@ -404,13 +405,26 @@ def parse_cues(text: str | None) -> list[dict]:
     return out
 
 
+def thinking_cfg():
+    try:
+        return types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
+    except Exception:
+        return None
+
+
 def config_variants(want_schema: bool):
     base = dict(max_output_tokens=65536, response_mime_type="application/json",
                 system_instruction=SYSTEM)
+    tc = thinking_cfg()
     v = []
-    if want_schema:
-        v.append(dict(base, response_schema=CUES_SCHEMA, temperature=0.0))
-    v.append(dict(base, temperature=0.0))
+    for use_tc in ([tc, None] if tc is not None else [None]):
+        for use_schema in ([True, False] if want_schema else [False]):
+            kw = dict(base, temperature=0.0)
+            if use_schema:
+                kw["response_schema"] = CUES_SCHEMA
+            if use_tc is not None:
+                kw["thinking_config"] = use_tc
+            v.append(kw)
     v.append(dict(base))
     v.append(dict(system_instruction=SYSTEM, response_mime_type="text/plain"))
     return v
@@ -686,6 +700,66 @@ def calibrate(cues: list[dict], sp_start: float, sp_end: float):
     return cues, info
 
 
+def merge_tiny(cues: list[dict], maxw: int, min_dur: float = 0.35) -> list[dict]:
+    """০.৩৫ সেকেন্ডের কম কিউ — সম্ভব হলে প্রতিবেশীর সাথে জোড়া লাগাও"""
+    changed = True
+    while changed and len(cues) > 1:
+        changed = False
+        for i, c in enumerate(cues):
+            if c["end"] - c["start"] >= min_dur:
+                continue
+            if i > 0 and len((cues[i - 1]["text"] + " " + c["text"]).split()) <= maxw:
+                cues[i - 1]["end"] = c["end"]
+                cues[i - 1]["text"] = cues[i - 1]["text"] + " " + c["text"]
+                cues.pop(i)
+                changed = True
+                break
+            if i + 1 < len(cues) and len((c["text"] + " " + cues[i + 1]["text"]).split()) <= maxw:
+                cues[i + 1]["start"] = c["start"]
+                cues[i + 1]["text"] = c["text"] + " " + cues[i + 1]["text"]
+                cues.pop(i)
+                changed = True
+                break
+    return cues
+
+
+def widen_short(cues: list[dict], min_dur: float = 0.45, duration: float | None = None) -> list[dict]:
+    """পড়া যায় না এমন ছোট কিউ — আগের ফাঁক/কিউ থেকে সময় নিয়ে বড় করে (অডিওর শেষ ছাড়িয়ে নয়)"""
+    n = len(cues)
+    for i in range(n - 1, -1, -1):
+        c = cues[i]
+        d = c["end"] - c["start"]
+        if d >= min_dur:
+            continue
+        need = min_dur - d
+
+        prev_end = cues[i - 1]["end"] if i > 0 else 0.0
+        gap = max(0.0, c["start"] - prev_end)
+        take = min(need, gap)
+        c["start"] -= take
+        need -= take
+
+        if need > 0.01 and i > 0:
+            prev = cues[i - 1]
+            room = max(0.0, (prev["end"] - prev["start"]) - min_dur)
+            give = min(need, room)
+            prev["end"] -= give
+            c["start"] -= give
+            need -= give
+
+        if need > 0.01:
+            limit = cues[i + 1]["start"] if i + 1 < n else (duration if duration else c["end"] + need)
+            c["end"] = min(c["end"] + need, limit)
+
+        c["start"] = max(0.0, c["start"])
+        c["end"] = max(c["start"] + 0.15, c["end"])
+        if duration:
+            c["end"] = min(c["end"], duration)
+            if c["start"] > duration - 0.1:
+                c["start"] = max(0.0, duration - 0.1)
+    return cues
+
+
 def fmt_ts(t: float) -> str:
     ms = int(round(max(0.0, t) * 1000))
     h, ms = divmod(ms, 3_600_000)
@@ -878,6 +952,12 @@ def main() -> int:
         if en - st >= 0.12 and c["text"].strip():
             final.append({"start": round(st, 3), "end": round(en, 3), "text": c["text"].strip()})
     cleaned = fix_overlaps(final)
+    cleaned = widen_short(cleaned, 0.45, duration)
+    cleaned = merge_tiny(cleaned, MAX_WORDS, 0.35)
+    cleaned = fix_overlaps(cleaned)
+    for c in cleaned:
+        c["start"] = round(max(0.0, min(c["start"], duration)), 3)
+        c["end"] = round(max(c["start"] + 0.15, min(c["end"], duration)), 3)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     srt_path = OUT_DIR / f"{OUT_NAME}.srt"

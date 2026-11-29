@@ -52,6 +52,10 @@ def env(name: str, default: str | None = None) -> str | None:
     return str(v).strip()
 
 
+class QuotaError(RuntimeError):
+    """এই মডেলের ফ্রি-টিয়ার কোটা শেষ — রিট্রাই করে সময়/কোটা নষ্ট করবেন না"""
+
+
 MAX_WORDS = max(1, int(env("MAX_WORDS", "4")))
 CHUNK_SECONDS = float(env("CHUNK_SECONDS", "240"))
 MODEL_OVERRIDE = env("MODEL", "") or ""
@@ -59,12 +63,15 @@ AUDIO_PATH = env("AUDIO_PATH", "input/voice.mp3")
 AUDIO_URL = env("AUDIO_URL", "") or ""
 TRANSCRIPT_PATH = env("TRANSCRIPT_PATH", "input/script.txt")
 CALIBRATE = (env("CALIBRATE", "1") or "1").lower() not in ("0", "false", "no")
+ALIGN_MODE = (env("ALIGN_MODE", "auto") or "auto").lower()   # auto|align|transcribe
+STRICT = (env("STRICT", "1") or "1").lower() not in ("0", "false", "no")
+THINKING_BUDGET = int(env("THINKING_BUDGET", "0"))   # 0 = ভাবা বন্ধ (দ্রুত)
 OUT_NAME = env("OUT_NAME", "voice")
 OUT_DIR = Path(env("OUT_DIR", "output"))
 
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus", ".webm"}
 MIME = {
-    ".mp3": "audio/mp3", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
     ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac",
     ".opus": "audio/opus", ".webm": "audio/webm",
 }
@@ -201,13 +208,12 @@ BAD_TOKENS = ("tts", "image", "imagen", "embedding", "veo", "aqa", "live",
               "native-audio", "robotics", "computer-use")
 
 PREFERRED = [
+    r"gemini-3\.5-flash",
+    r"gemini-3\.[0-9]+-flash",
+    r"gemini-[0-9.]+-flash",
     r"gemini-3\.5-flash-lite",
-    r"gemini-3\.5-flash-lite(-[0-9a-z\-]+)?",
     r"gemini-3\.[0-9]+-flash-lite(-[0-9a-z\-]+)?",
     r"gemini-[0-9.]+-flash-lite(-[0-9a-z\-]+)?",
-    r"gemini-3\.5-flash",
-    r"gemini-3\.[0-9]+-flash(-[0-9a-z\-]+)?",
-    r"gemini-[0-9.]+-flash(-[0-9a-z\-]+)?",
 ]
 
 
@@ -223,34 +229,31 @@ def list_models(client) -> list[str]:
     return names
 
 
-def resolve_model(client) -> str:
+def resolve_models(client) -> list[str]:
+    """কোটা শেষ হলে যে ক্রমে পরের মডেল চেষ্টা করবে"""
     if MODEL_OVERRIDE:
-        log(f"model (override): {MODEL_OVERRIDE}")
-        return MODEL_OVERRIDE
+        chain = [x.strip() for x in MODEL_OVERRIDE.split(",") if x.strip()]
+        log(f"model (override): {', '.join(chain)}")
+        return chain
 
     names = list_models(client)
     log(f"available models: {len(names)}")
     usable = [n for n in names if not any(b in n.lower() for b in BAD_TOKENS)]
-    if usable:
-        log("usable: " + ", ".join(sorted(usable)[:30]))
 
+    chain: list[str] = []
     for pat in PREFERRED:
         rx = re.compile(pat + r"$")
         hits = [n for n in usable if rx.search(n)]
-        if hits:
-            hits.sort(key=lambda n: ("preview" in n or "exp" in n, len(n)))
-            log(f"model (auto): {hits[0]}   [pattern {pat}]")
-            return hits[0]
+        hits.sort(key=lambda n: ("preview" in n or "exp" in n, len(n)))
+        for h in hits:
+            if h not in chain:
+                chain.append(h)
+    if not chain:
+        chain = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
-    if usable:
-        hits = [n for n in usable if "flash" in n.lower()]
-        if hits:
-            hits.sort(key=len)
-            log(f"model (fallback flash): {hits[0]}")
-            return hits[0]
-
-    log("⚠️ flash-lite মডেল পাওয়া যায়নি — ডিফল্ট নাম দিয়ে চেষ্টা")
-    return "gemini-3.5-flash-lite"
+    chain = chain[:4]
+    log(f"model chain: {' → '.join(chain)}")
+    return chain
 
 
 # ─────────────────────────────────────────────────────────── upload
@@ -266,8 +269,9 @@ def upload_audio(client, path: Path):
     for _ in range(90):
         state = getattr(getattr(f, "state", None), "name", str(getattr(f, "state", "")))
         if state == "ACTIVE":
-            log(f"  file ACTIVE → {f.uri}")
-            return f, mime
+            real = getattr(f, "mime_type", None) or mime
+            log(f"  file ACTIVE → {f.uri}  ({real})")
+            return f, real
         if state == "FAILED":
             raise RuntimeError(f"file upload FAILED: {f}")
         time.sleep(2)
@@ -402,21 +406,44 @@ def parse_cues(text: str | None) -> list[dict]:
     return out
 
 
+def thinking_cfg():
+    try:
+        return types.ThinkingConfig(thinking_budget=THINKING_BUDGET)
+    except Exception:
+        return None
+
+
 def config_variants(want_schema: bool):
     base = dict(max_output_tokens=65536, response_mime_type="application/json",
                 system_instruction=SYSTEM)
+    tc = thinking_cfg()
     v = []
-    if want_schema:
-        v.append(dict(base, response_schema=CUES_SCHEMA, temperature=0.0))
-    v.append(dict(base, temperature=0.0))
+    for use_tc in ([tc, None] if tc is not None else [None]):
+        for use_schema in ([True, False] if want_schema else [False]):
+            kw = dict(base, temperature=0.0)
+            if use_schema:
+                kw["response_schema"] = CUES_SCHEMA
+            if use_tc is not None:
+                kw["thinking_config"] = use_tc
+            v.append(kw)
     v.append(dict(base))
     v.append(dict(system_instruction=SYSTEM, response_mime_type="text/plain"))
     return v
 
 
+def audio_part(uri: str, mime: str | None):
+    """সার্ভার নিজেই ফাইলের mime জানে — তাই mime ছাড়াই আগে চেষ্টা"""
+    for kw in ({"file_uri": uri}, {"file_uri": uri, "mime_type": mime}):
+        try:
+            return types.Part.from_uri(**{k: v for k, v in kw.items() if v})
+        except Exception:
+            continue
+    return types.Part.from_uri(file_uri=uri)
+
+
 def call_model(client, model: str, uri: str, mime: str, prompt: str) -> list[dict]:
     contents = [types.Content(role="user", parts=[
-        types.Part.from_uri(file_uri=uri, mime_type=mime),
+        audio_part(uri, mime),
         types.Part(text=prompt),
     ])]
     last_err: Exception | None = None
@@ -441,10 +468,14 @@ def call_model(client, model: str, uri: str, mime: str, prompt: str) -> list[dic
             last_err = RuntimeError("মডেল কোনো কিউ দেয়নি")
             log(f"  variant {n}: no cues, trying next ...")
         except Exception as e:
+            msg = str(e)
             last_err = e
-            log(f"  variant {n} failed: {type(e).__name__}: {str(e)[:200]}")
-            if "RESOURCE_EXHAUSTED" in str(e) or "429" in str(e):
-                time.sleep(8)
+            if any(m in msg for m in ("RESOURCE_EXHAUSTED", "429", "PERMISSION_DENIED",
+                                      "UNAUTHENTICATED", "API key not valid",
+                                      "quota", "Quota")):
+                # কোটা/অনুমতি — অন্য ভ্যারিয়েন্ট চেষ্টা করে কোটা নষ্ট করার মানে নেই
+                raise QuotaError(msg[:300]) from e
+            log(f"  variant {n} failed: {type(e).__name__}: {msg[:160]}")
     raise RuntimeError(f"model call failed: {last_err}")
 
 
@@ -509,6 +540,145 @@ def merge_short(cues: list[dict], maxw: int, min_dur: float = 0.50) -> list[dict
     return out
 
 
+STRONG_PUNCT = "।?!…"
+WEAK_PUNCT = ",;—"
+
+
+def flatten_words(cues: list[dict]):
+    """কিউ → [(শব্দ, শুরু, শেষ)] ; কিউয়ের সময় শব্দে ভাগ হয় অক্ষরের ওজনে"""
+    out = []
+    for c in cues:
+        ws = c["text"].split()
+        if not ws:
+            continue
+        weights = [max(1, len(w)) for w in ws]
+        total = sum(weights)
+        dur = max(0.05, c["end"] - c["start"])
+        t = c["start"]
+        for w, wt in zip(ws, weights):
+            d = dur * wt / total
+            out.append((w, t, t + d))
+            t += d
+    return out
+
+
+def group_words(words, maxw: int):
+    """
+    শব্দ → কিউ। নিয়ম:
+      - কখনো maxw এর বেশি নয়
+      - যতিচিহ্নে ভাঙাকে অগ্রাধিকার (maxw-এ পৌঁছালেও ভেতরের যতিচিহ্নে ভাঙা ভালো)
+      - পরের শব্দেই বাক্য শেষ হলে (। ? ! …) একটা শব্দ কমিয়ে ভাঙা
+    """
+    out: list[list] = []
+    cur: list = []
+    i = 0
+    n = len(words)
+    while i < n:
+        w, st, en = words[i]
+        cur.append((w, st, en))
+        i += 1
+        last = w[-1:]
+
+        if len(cur) >= maxw:
+            # ১) ভেতরে যতিচিহ্ন থাকলে সেখানেই ভাঙো
+            cut = -1
+            for k in range(len(cur) - 2, 0, -1):
+                if cur[k][0][-1:] in STRONG_PUNCT or cur[k][0][-1:] in WEAK_PUNCT:
+                    cut = k
+                    break
+            if cut > 0:
+                out.append(cur[:cut + 1])
+                cur = cur[cut + 1:]
+            elif i < n and words[i][0][-1:] in STRONG_PUNCT and len(cur) > 2:
+                # ২) পরের শব্দেই বাক্য শেষ → শেষ শব্দটা পরের কিউতে
+                tail = cur.pop()
+                out.append(cur)
+                cur = [tail]
+            else:
+                out.append(cur)
+                cur = []
+            continue
+
+        if len(cur) >= 2 and last in STRONG_PUNCT:
+            out.append(cur); cur = []
+        elif len(cur) >= max(3, maxw - 1) and last in WEAK_PUNCT:
+            out.append(cur); cur = []
+
+    if cur:
+        out.append(cur)
+
+    return [
+        {"start": round(g[0][1], 3),
+         "end": round(max(g[-1][2], g[0][1] + 0.20), 3),
+         "text": " ".join(x[0] for x in g)}
+        for g in out
+    ]
+
+
+def snap_to_script(cues: list[dict], script: str, maxw: int) -> list[dict]:
+    """
+    মডেলের টাইমিং রাখে, কিন্তু টেক্সট ১০০% স্ক্রিপ্ট থেকে নেয়।
+    - ভুল শোনা শব্দ → স্ক্রিপ্টের শব্দে বদলায় (টাইমিং সেই ব্লকের ভেতরে ভাগ হয়)
+    - মডেলের বাড়তি শব্দ (হ্যালুসিনেশন) → বাদ
+    - মডেলের বাদ পড়া শব্দ → প্রতিবেশীর ফাঁকে বসায়
+    """
+    from difflib import SequenceMatcher
+
+    flat = flatten_words(cues)
+    if not flat:
+        return cues
+    a = script.split()
+    b = [w for w, _, _ in flat]
+    sm = SequenceMatcher(None, a, b, autojunk=False)
+
+    new: list[tuple[str, float, float]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                _, st, en = flat[j1 + k]
+                new.append((a[i1 + k], st, en))
+
+        elif tag == "replace":
+            words = a[i1:i2]
+            if not words:
+                continue
+            t0 = flat[j1][1]
+            t1 = flat[j2 - 1][2]
+            span = max(0.05 * len(words), t1 - t0)
+            weights = [max(1, len(w)) for w in words]
+            tot = sum(weights)
+            t = t0
+            for w, wt in zip(words, weights):
+                d = span * wt / tot
+                new.append((w, t, t + d))
+                t += d
+
+        elif tag == "delete":
+            words = a[i1:i2]
+            if not words:
+                continue
+            prev_end = flat[j1 - 1][2] if j1 > 0 else flat[0][1]
+            next_start = flat[j1][1] if j1 < len(flat) else flat[-1][2]
+            if next_start <= prev_end + 0.02:
+                next_start = prev_end + 0.12 * len(words)
+            span = max(0.12 * len(words), next_start - prev_end)
+            step = span / len(words)
+            for k, w in enumerate(words):
+                st = prev_end + k * step
+                new.append((w, st, st + step))
+
+        # tag == "insert" → মডেল যা বানিয়েছে, স্ক্রিপ্টে নেই → বাদ
+
+    for i in range(1, len(new)):
+        w, st, en = new[i]
+        if st < new[i - 1][2]:
+            st = new[i - 1][2]
+            en = max(st + 0.02, en)
+            new[i] = (w, st, en)
+
+    return group_words(new, maxw)
+
+
 def calibrate(cues: list[dict], sp_start: float, sp_end: float):
     """শেষ কিউ যেন অডিওর শেষ কথায় শেষ হয় — ক্রমিক ড্রিফট ঠিক করে"""
     info = {"applied": False}
@@ -533,6 +703,98 @@ def calibrate(cues: list[dict], sp_start: float, sp_end: float):
         c["end"] = sp_start + (c["end"] + shift - sp_start) * scale
     info = {"applied": True, "shift": round(shift, 3), "scale": round(scale, 4)}
     return cues, info
+
+
+def affine_fit(cues: list[dict], r0: float, r1: float) -> list[dict]:
+    """
+    মডেলের কিউগুলোর স্প্যান → আসল কথার স্প্যানে আফাইন ম্যাপ।
+    এতে চাঙ্কের ভেতরে বড় ফাঁক (কথা বাদ পড়া) আর থাকে না।
+    """
+    if len(cues) < 1:
+        return cues
+    m0, m1 = cues[0]["start"], cues[-1]["end"]
+    if (m1 - m0) < 0.3 or (r1 - r0) < 0.3:
+        return cues
+    scale = (r1 - r0) / (m1 - m0)
+    for c in cues:
+        c["start"] = r0 + (c["start"] - m0) * scale
+        c["end"] = r0 + (c["end"] - m0) * scale
+    return cues
+
+
+def enforce_min_backward(cues: list[dict], duration: float, min_dur: float = 0.45) -> list[dict]:
+    """
+    শেষ কিউ থেকে পেছনে হেঁটে প্রতিটা কিউকে min_dur দাও।
+    জায়গা না থাকলে আগের কিউ থেকে ধার নেয় (ক্যাসকেড)।
+    """
+    end = duration
+    for i in range(len(cues) - 1, -1, -1):
+        c = cues[i]
+        c["end"] = min(c["end"], end)
+        if c["end"] - c["start"] < min_dur:
+            c["start"] = max(0.0, c["end"] - min_dur)
+        end = c["start"] - 0.01
+    return cues
+
+
+def merge_tiny(cues: list[dict], maxw: int, min_dur: float = 0.35) -> list[dict]:
+    """০.৩৫ সেকেন্ডের কম কিউ — সম্ভব হলে প্রতিবেশীর সাথে জোড়া লাগাও"""
+    changed = True
+    while changed and len(cues) > 1:
+        changed = False
+        for i, c in enumerate(cues):
+            if c["end"] - c["start"] >= min_dur:
+                continue
+            if i > 0 and len((cues[i - 1]["text"] + " " + c["text"]).split()) <= maxw:
+                cues[i - 1]["end"] = c["end"]
+                cues[i - 1]["text"] = cues[i - 1]["text"] + " " + c["text"]
+                cues.pop(i)
+                changed = True
+                break
+            if i + 1 < len(cues) and len((c["text"] + " " + cues[i + 1]["text"]).split()) <= maxw:
+                cues[i + 1]["start"] = c["start"]
+                cues[i + 1]["text"] = c["text"] + " " + cues[i + 1]["text"]
+                cues.pop(i)
+                changed = True
+                break
+    return cues
+
+
+def widen_short(cues: list[dict], min_dur: float = 0.45, duration: float | None = None) -> list[dict]:
+    """পড়া যায় না এমন ছোট কিউ — আগের ফাঁক/কিউ থেকে সময় নিয়ে বড় করে (অডিওর শেষ ছাড়িয়ে নয়)"""
+    n = len(cues)
+    for i in range(n - 1, -1, -1):
+        c = cues[i]
+        d = c["end"] - c["start"]
+        if d >= min_dur:
+            continue
+        need = min_dur - d
+
+        prev_end = cues[i - 1]["end"] if i > 0 else 0.0
+        gap = max(0.0, c["start"] - prev_end)
+        take = min(need, gap)
+        c["start"] -= take
+        need -= take
+
+        if need > 0.01 and i > 0:
+            prev = cues[i - 1]
+            room = max(0.0, (prev["end"] - prev["start"]) - min_dur)
+            give = min(need, room)
+            prev["end"] -= give
+            c["start"] -= give
+            need -= give
+
+        if need > 0.01:
+            limit = cues[i + 1]["start"] if i + 1 < n else (duration if duration else c["end"] + need)
+            c["end"] = min(c["end"] + need, limit)
+
+        c["start"] = max(0.0, c["start"])
+        c["end"] = max(c["start"] + 0.15, c["end"])
+        if duration:
+            c["end"] = min(c["end"], duration)
+            if c["start"] > duration - 0.1:
+                c["start"] = max(0.0, duration - 0.1)
+    return cues
 
 
 def fmt_ts(t: float) -> str:
@@ -570,7 +832,16 @@ def plan_chunks(path: Path, duration: float) -> list[tuple[float, float]]:
     bounds.append(duration)
 
     bounds = sorted({round(b, 2) for b in bounds})
-    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+    parts = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # খুব ছোট টুকরো (যেমন স্পিচ-গ্যাপে পড়ে ১ সেকেন্ড) প্রতিবেশীর সাথে জোড়া
+    merged: list[tuple[float, float]] = []
+    for st, en in parts:
+        if merged and ((en - st) < 8.0 or (merged[-1][1] - merged[-1][0]) < 8.0):
+            merged[-1] = (merged[-1][0], en)
+        else:
+            merged.append((st, en))
+    return merged
 
 
 def slice_script(script: str, c0: float, c1: float, duration: float) -> str:
@@ -605,7 +876,8 @@ def main() -> int:
     else:
         log("script    : নেই → TRANSCRIBE mode")
 
-    model = resolve_model(client)
+    models = resolve_models(client)
+    model = models[0]
 
     sp_start, sp_end = speech_bounds(audio, duration)
     log(f"speech    : {sp_start:.2f}s → {sp_end:.2f}s")
@@ -617,7 +889,9 @@ def main() -> int:
     tmp.mkdir(exist_ok=True)
 
     all_cues: list[dict] = []
-    used_mode = "align" if (script and len(chunks) == 1) else "transcribe"
+    chunk_covs: list[float] = []
+    used_mode = ("align" if (script and ALIGN_MODE != "transcribe") else "transcribe")
+    used_mode += f"/{len(chunks)}chunk"
 
     for idx, (c0, c1) in enumerate(chunks, 1):
         if len(chunks) == 1:
@@ -626,16 +900,40 @@ def main() -> int:
             src = tmp / f"chunk{idx:02d}.mp3"
             cut_chunk(audio, c0, c1, src)
         d = ffprobe_duration(src) or (c1 - c0)
-        log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s)")
+        ls, le = speech_bounds(src, d)
+        log(f"— chunk {idx}/{len(chunks)}  {c0:.1f}s→{c1:.1f}s  ({d:.2f}s, কথা {ls:.1f}-{le:.1f})")
 
         f, mime = upload_audio(client, src)
-        if script:
+        want_align = bool(script) and ALIGN_MODE != "transcribe"
+        if want_align:
             seg = script if len(chunks) == 1 else slice_script(script, c0, c1, duration)
             prompt = prompt_align(seg, d, MAX_WORDS, partial=len(chunks) > 1)
         else:
             prompt = prompt_transcribe(d, MAX_WORDS, None)
 
-        cues = call_model(client, model, f.uri, mime, prompt)
+        cues = None
+        for mi, mname in enumerate(models):
+            try:
+                cues = call_model(client, mname, f.uri, mime, prompt)
+                if mi > 0:
+                    log(f"  ↪ ব্যবহার করছি: {mname}")
+                model = mname
+                models = [mname] + [m for m in models if m != mname]  # পরের চাঙ্কেও এটাই
+                break
+            except QuotaError as qe:
+                log(f"  ⚠️ {mname}: কোটা শেষ — পরের মডেল")
+                if mi == len(models) - 1:
+                    raise SystemExit(f"❌ সব মডেলের ফ্রি কোটা শেষ ({mname}): {qe}")
+                continue
+        if cues is None:
+            raise SystemExit("❌ কোনো মডেল থেকে ফল আসেনি")
+        if cues:
+            before = cues[-1]["end"] - cues[0]["start"]
+            if (le - ls) > 0.3:
+                chunk_covs.append(min(1.0, before / (le - ls)))
+            cues = affine_fit(cues, ls, le)
+            after = cues[-1]["end"] - cues[0]["start"]
+            log(f"  span: model {before:.1f}s → speech {after:.1f}s")
         log(f"  → {len(cues)} cues")
 
         for c in cues:
@@ -669,6 +967,62 @@ def main() -> int:
         if e - s >= 0.12 and c["text"].strip():
             cleaned.append({"start": round(s, 3), "end": round(e, 3), "text": c["text"].strip()})
     cleaned = fix_overlaps(cleaned)
+
+    # ── গুণমান গেট (মডেলের কাঁচা ফলের ওপর): খারাপ হলে SRT লিখে চুপ করে যাবে না
+    span = max(0.1, sp_end - sp_start)
+    coverage = ((cleaned[-1]["end"] - cleaned[0]["start"]) / span) if cleaned else 0.0
+    from difflib import SequenceMatcher
+    order_ratio = 1.0
+    raw_words = sum(len(c["text"].split()) for c in cleaned)
+    if script and cleaned:
+        joined = " ".join(c["text"] for c in cleaned)
+        order_ratio = SequenceMatcher(None, script, joined).ratio()
+    log(f"raw       : coverage {coverage*100:.1f}%  text-order {order_ratio*100:.1f}%  "
+        f"words {raw_words}")
+    problems = []
+    raw_cov = min(chunk_covs) if chunk_covs else 1.0
+    log(f"model span : {raw_cov*100:.0f}% (মডেলের কাঁচা টাইমিং কতটা জুড়েছিল)")
+    if raw_cov < 0.45:
+        problems.append(f"মডেলের টাইমিং খুব সংকুচিত ({raw_cov*100:.0f}%) — ফল বিশ্বাসযোগ্য নয়")
+    if script:
+        sw = len(script.split())
+        if sw and not (0.85 <= raw_words / sw <= 1.25):
+            problems.append(f"শব্দসংখ্যা অনেক কম/বেশি: স্ক্রিপ্ট {sw}, মডেল {raw_words}")
+        if order_ratio < 0.55:
+            problems.append(f"লাইনের ক্রম এলোমেলো ({order_ratio*100:.0f}% মিল)")
+    if problems and STRICT:
+        raise SystemExit("❌ গুণমান গেট ব্যর্থ:\n  - " + "\n  - ".join(problems)
+                         + "\n  (STRICT=0 দিলে জোর করে লিখবে)")
+
+    # ── টেক্সট স্ক্রিপ্টে স্ন্যাপ (হুবহু বানান), টাইমিং মডেলের
+    snapped = False
+    if script:
+        before = len(cleaned)
+        cleaned = snap_to_script(cleaned, script, MAX_WORDS)
+        cleaned = fix_overlaps(cleaned)
+        snapped = True
+        log(f"snap      : {before} cues → {len(cleaned)} cues, text locked to script")
+        if cleaned:
+            cov2 = (cleaned[-1]["end"] - cleaned[0]["start"]) / span
+            log(f"snapped   : coverage {cov2*100:.1f}%")
+            if cov2 < 0.80 and STRICT:
+                raise SystemExit(f"❌ স্ন্যাপের পরেও coverage কম ({cov2*100:.0f}%)")
+
+    # ── চূড়ান্ত clamp
+    final = []
+    for c in cleaned:
+        st = max(0.0, min(c["start"], duration))
+        en = max(st + 0.15, min(c["end"], duration))
+        if en - st >= 0.12 and c["text"].strip():
+            final.append({"start": round(st, 3), "end": round(en, 3), "text": c["text"].strip()})
+    cleaned = fix_overlaps(final)
+    cleaned = widen_short(cleaned, 0.45, duration)
+    cleaned = enforce_min_backward(cleaned, duration, 0.45)
+    cleaned = merge_tiny(cleaned, MAX_WORDS, 0.35)
+    cleaned = fix_overlaps(cleaned)
+    for c in cleaned:
+        c["start"] = round(max(0.0, min(c["start"], duration)), 3)
+        c["end"] = round(max(c["start"] + 0.15, min(c["end"], duration)), 3)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     srt_path = OUT_DIR / f"{OUT_NAME}.srt"
@@ -711,6 +1065,10 @@ def main() -> int:
         if gaps:
             rep.append(f"max gap        : {max(gaps):.2f}s")
     rep.append(f"calibration    : {calib}")
+    rep.append(f"snapped        : {snapped}  (টেক্সট স্ক্রিপ্ট থেকে লক করা)")
+    rep.append(f"model span     : {raw_cov*100:.0f}%  (কাঁচা টাইমিং; ১০০% এর কম হলে টেনে ঠিক করা হয়েছে)")
+    rep.append(f"coverage       : {coverage*100:.1f}%  (কথার কতটা জুড়ে আছে)")
+    rep.append(f"text order     : {order_ratio*100:.1f}%  (স্ক্রিপ্টের সাথে মিল)")
     rep.append("")
     rep.append("=== WARNINGS ===")
     rep.append(f"cues over {MAX_WORDS} words : {over[:12] if over else 'none ✓'}")

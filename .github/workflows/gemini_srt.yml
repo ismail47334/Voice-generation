@@ -1,4 +1,4 @@
-name: Gemini SRT Generator (Flash Lite)
+name: Gemini SRT Generator (Bengali)
 
 # অডিও আপলোড করে হুবহু টাইমস্ট্যাম্পসহ SRT বানায় (প্রতি লাইনে ৩–৪ শব্দ)
 
@@ -22,12 +22,16 @@ on:
         default: '4'
         required: false
       model:
-        description: 'মডেল (খালি = অটো flash-lite)'
+        description: 'মডেল (খালি = অটো; কমা দিয়ে চেইন দেওয়া যায়)'
         default: ''
         required: false
       chunk_seconds:
-        description: 'লম্বা অডিও ভাগ করার সেকেন্ড (0 = ভাগ নয়)'
-        default: '240'
+        description: 'ভাগ করার সেকেন্ড (0 = এক রিকোয়েস্টেই পুরোটা — কোটা বাঁচে)'
+        default: '0'
+        required: false
+      align_mode:
+        description: 'auto | align (স্ক্রিপ্ট বসাবে) | transcribe (শুনে লিখবে)'
+        default: 'auto'
         required: false
 
   push:
@@ -85,7 +89,8 @@ jobs:
           TRANSCRIPT_PATH: ${{ github.event.inputs.transcript_path || 'input/script.txt' }}
           MAX_WORDS: ${{ github.event.inputs.max_words || '4' }}
           MODEL: ${{ github.event.inputs.model }}
-          CHUNK_SECONDS: ${{ github.event.inputs.chunk_seconds || '240' }}
+          CHUNK_SECONDS: ${{ github.event.inputs.chunk_seconds || '0' }}
+          ALIGN_MODE: ${{ github.event.inputs.align_mode || 'auto' }}
           CALIBRATE: '1'
         run: python scripts/gemini_srt.py
 

@@ -700,6 +700,25 @@ def calibrate(cues: list[dict], sp_start: float, sp_end: float):
     return cues, info
 
 
+def fit_chunk(cues: list[dict], lo: float, hi: float, min_cov: float = 0.88) -> list[dict]:
+    """চাঙ্কের ভেতরে মডেলের কিউ ছোট অংশে জমে গেলে পুরো চাঙ্ক জুড়ে টেনে দাও"""
+    if len(cues) < 1:
+        return cues
+    first, last = cues[0]["start"], cues[-1]["end"]
+    span_model = last - first
+    span_real = hi - lo
+    if span_model <= 0.2 or span_real <= 0.2:
+        return cues
+    cov = span_model / span_real
+    if cov >= min_cov:
+        return cues
+    scale = span_real / span_model
+    for c in cues:
+        c["start"] = lo + (c["start"] - first) * scale
+        c["end"] = lo + (c["end"] - first) * scale
+    return cues
+
+
 def merge_tiny(cues: list[dict], maxw: int, min_dur: float = 0.35) -> list[dict]:
     """০.৩৫ সেকেন্ডের কম কিউ — সম্ভব হলে প্রতিবেশীর সাথে জোড়া লাগাও"""
     changed = True
@@ -872,6 +891,12 @@ def main() -> int:
             prompt = prompt_transcribe(d, MAX_WORDS, None)
 
         cues = call_model(client, model, f.uri, mime, prompt)
+        if len(chunks) > 1:
+            before = (cues[-1]["end"] - cues[0]["start"]) if cues else 0.0
+            cues = fit_chunk(cues, 0.0, d)
+            after = (cues[-1]["end"] - cues[0]["start"]) if cues else 0.0
+            if abs(after - before) > 0.3:
+                log(f"  stretch: {before:.1f}s → {after:.1f}s (চাঙ্ক {d:.1f}s)")
         log(f"  → {len(cues)} cues")
 
         for c in cues:

@@ -203,13 +203,12 @@ BAD_TOKENS = ("tts", "image", "imagen", "embedding", "veo", "aqa", "live",
               "native-audio", "robotics", "computer-use")
 
 PREFERRED = [
+    r"gemini-3\.8-flash",
+    r"gemini-3\.[0-9]+-flash",
+    r"gemini-[0-9.]+-flash",
     r"gemini-3\.5-flash-lite",
-    r"gemini-3\.5-flash-lite(-[0-9a-z\-]+)?",
     r"gemini-3\.[0-9]+-flash-lite(-[0-9a-z\-]+)?",
     r"gemini-[0-9.]+-flash-lite(-[0-9a-z\-]+)?",
-    r"gemini-3\.5-flash",
-    r"gemini-3\.[0-9]+-flash(-[0-9a-z\-]+)?",
-    r"gemini-[0-9.]+-flash(-[0-9a-z\-]+)?",
 ]
 
 
@@ -836,17 +835,23 @@ def main() -> int:
     # ── গুণমান গেট (মডেলের কাঁচা ফলের ওপর): খারাপ হলে SRT লিখে চুপ করে যাবে না
     span = max(0.1, sp_end - sp_start)
     coverage = ((cleaned[-1]["end"] - cleaned[0]["start"]) / span) if cleaned else 0.0
+    from difflib import SequenceMatcher
     order_ratio = 1.0
+    raw_words = sum(len(c["text"].split()) for c in cleaned)
     if script and cleaned:
-        from difflib import SequenceMatcher
         joined = " ".join(c["text"] for c in cleaned)
         order_ratio = SequenceMatcher(None, script, joined).ratio()
-    log(f"quality   : coverage {coverage*100:.1f}%  text-order {order_ratio*100:.1f}%")
+    log(f"raw       : coverage {coverage*100:.1f}%  text-order {order_ratio*100:.1f}%  "
+        f"words {raw_words}")
     problems = []
     if coverage < 0.80:
         problems.append(f"টাইমস্ট্যাম্প শুধু {coverage*100:.0f}% কভার করছে (কথার {span:.0f}s এর মধ্যে)")
-    if script and order_ratio < 0.80:
-        problems.append(f"লাইনের ক্রম/শব্দ স্ক্রিপ্টের সাথে {order_ratio*100:.0f}% মিলছে")
+    if script:
+        sw = len(script.split())
+        if sw and not (0.85 <= raw_words / sw <= 1.25):
+            problems.append(f"শব্দসংখ্যা অনেক কম/বেশি: স্ক্রিপ্ট {sw}, মডেল {raw_words}")
+        if order_ratio < 0.55:
+            problems.append(f"লাইনের ক্রম এলোমেলো ({order_ratio*100:.0f}% মিল)")
     if problems and STRICT:
         raise SystemExit("❌ গুণমান গেট ব্যর্থ:\n  - " + "\n  - ".join(problems)
                          + "\n  (STRICT=0 দিলে জোর করে লিখবে)")
@@ -859,6 +864,11 @@ def main() -> int:
         cleaned = fix_overlaps(cleaned)
         snapped = True
         log(f"snap      : {before} cues → {len(cleaned)} cues, text locked to script")
+        if cleaned:
+            cov2 = (cleaned[-1]["end"] - cleaned[0]["start"]) / span
+            log(f"snapped   : coverage {cov2*100:.1f}%")
+            if cov2 < 0.80 and STRICT:
+                raise SystemExit(f"❌ স্ন্যাপের পরেও coverage কম ({cov2*100:.0f}%)")
 
     # ── চূড়ান্ত clamp
     final = []

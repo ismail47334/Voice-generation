@@ -7,7 +7,7 @@ on:
       - 'voice_text.txt'
       - 'ref_text.txt'
       - 'ref_audio/**'
-      - 'scripts/**'
+      - 'scripts/indicf5_generate.py'
 
 jobs:
   generate-bangla-voice:

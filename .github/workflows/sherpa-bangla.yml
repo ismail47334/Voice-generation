@@ -5,7 +5,7 @@ on:
   push:
     paths:
       - 'voice_text.txt'
-      - 'scripts/**'
+      - 'scripts/sherpa_tts.py'
 
 jobs:
   generate-bangla-voice-sherpa:

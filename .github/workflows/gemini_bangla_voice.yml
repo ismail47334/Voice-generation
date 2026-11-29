@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+    paths:
+      - 'voice_text.txt'
+      - 'scripts/gemini_bangla_voice.py'
   workflow_dispatch:
 
 jobs:

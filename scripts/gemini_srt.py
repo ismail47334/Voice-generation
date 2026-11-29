@@ -522,6 +522,145 @@ def merge_short(cues: list[dict], maxw: int, min_dur: float = 0.50) -> list[dict
     return out
 
 
+STRONG_PUNCT = "।?!…"
+WEAK_PUNCT = ",;—"
+
+
+def flatten_words(cues: list[dict]):
+    """কিউ → [(শব্দ, শুরু, শেষ)] ; কিউয়ের সময় শব্দে ভাগ হয় অক্ষরের ওজনে"""
+    out = []
+    for c in cues:
+        ws = c["text"].split()
+        if not ws:
+            continue
+        weights = [max(1, len(w)) for w in ws]
+        total = sum(weights)
+        dur = max(0.05, c["end"] - c["start"])
+        t = c["start"]
+        for w, wt in zip(ws, weights):
+            d = dur * wt / total
+            out.append((w, t, t + d))
+            t += d
+    return out
+
+
+def group_words(words, maxw: int):
+    """
+    শব্দ → কিউ। নিয়ম:
+      - কখনো maxw এর বেশি নয়
+      - যতিচিহ্নে ভাঙাকে অগ্রাধিকার (maxw-এ পৌঁছালেও ভেতরের যতিচিহ্নে ভাঙা ভালো)
+      - পরের শব্দেই বাক্য শেষ হলে (। ? ! …) একটা শব্দ কমিয়ে ভাঙা
+    """
+    out: list[list] = []
+    cur: list = []
+    i = 0
+    n = len(words)
+    while i < n:
+        w, st, en = words[i]
+        cur.append((w, st, en))
+        i += 1
+        last = w[-1:]
+
+        if len(cur) >= maxw:
+            # ১) ভেতরে যতিচিহ্ন থাকলে সেখানেই ভাঙো
+            cut = -1
+            for k in range(len(cur) - 2, 0, -1):
+                if cur[k][0][-1:] in STRONG_PUNCT or cur[k][0][-1:] in WEAK_PUNCT:
+                    cut = k
+                    break
+            if cut > 0:
+                out.append(cur[:cut + 1])
+                cur = cur[cut + 1:]
+            elif i < n and words[i][0][-1:] in STRONG_PUNCT and len(cur) > 2:
+                # ২) পরের শব্দেই বাক্য শেষ → শেষ শব্দটা পরের কিউতে
+                tail = cur.pop()
+                out.append(cur)
+                cur = [tail]
+            else:
+                out.append(cur)
+                cur = []
+            continue
+
+        if len(cur) >= 2 and last in STRONG_PUNCT:
+            out.append(cur); cur = []
+        elif len(cur) >= max(3, maxw - 1) and last in WEAK_PUNCT:
+            out.append(cur); cur = []
+
+    if cur:
+        out.append(cur)
+
+    return [
+        {"start": round(g[0][1], 3),
+         "end": round(max(g[-1][2], g[0][1] + 0.20), 3),
+         "text": " ".join(x[0] for x in g)}
+        for g in out
+    ]
+
+
+def snap_to_script(cues: list[dict], script: str, maxw: int) -> list[dict]:
+    """
+    মডেলের টাইমিং রাখে, কিন্তু টেক্সট ১০০% স্ক্রিপ্ট থেকে নেয়।
+    - ভুল শোনা শব্দ → স্ক্রিপ্টের শব্দে বদলায় (টাইমিং সেই ব্লকের ভেতরে ভাগ হয়)
+    - মডেলের বাড়তি শব্দ (হ্যালুসিনেশন) → বাদ
+    - মডেলের বাদ পড়া শব্দ → প্রতিবেশীর ফাঁকে বসায়
+    """
+    from difflib import SequenceMatcher
+
+    flat = flatten_words(cues)
+    if not flat:
+        return cues
+    a = script.split()
+    b = [w for w, _, _ in flat]
+    sm = SequenceMatcher(None, a, b, autojunk=False)
+
+    new: list[tuple[str, float, float]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                _, st, en = flat[j1 + k]
+                new.append((a[i1 + k], st, en))
+
+        elif tag == "replace":
+            words = a[i1:i2]
+            if not words:
+                continue
+            t0 = flat[j1][1]
+            t1 = flat[j2 - 1][2]
+            span = max(0.05 * len(words), t1 - t0)
+            weights = [max(1, len(w)) for w in words]
+            tot = sum(weights)
+            t = t0
+            for w, wt in zip(words, weights):
+                d = span * wt / tot
+                new.append((w, t, t + d))
+                t += d
+
+        elif tag == "delete":
+            words = a[i1:i2]
+            if not words:
+                continue
+            prev_end = flat[j1 - 1][2] if j1 > 0 else flat[0][1]
+            next_start = flat[j1][1] if j1 < len(flat) else flat[-1][2]
+            if next_start <= prev_end + 0.02:
+                next_start = prev_end + 0.12 * len(words)
+            span = max(0.12 * len(words), next_start - prev_end)
+            step = span / len(words)
+            for k, w in enumerate(words):
+                st = prev_end + k * step
+                new.append((w, st, st + step))
+
+        # tag == "insert" → মডেল যা বানিয়েছে, স্ক্রিপ্টে নেই → বাদ
+
+    for i in range(1, len(new)):
+        w, st, en = new[i]
+        if st < new[i - 1][2]:
+            st = new[i - 1][2]
+            en = max(st + 0.02, en)
+            new[i] = (w, st, en)
+
+    return group_words(new, maxw)
+
+
 def calibrate(cues: list[dict], sp_start: float, sp_end: float):
     """শেষ কিউ যেন অডিওর শেষ কথায় শেষ হয় — ক্রমিক ড্রিফট ঠিক করে"""
     info = {"applied": False}
@@ -583,7 +722,16 @@ def plan_chunks(path: Path, duration: float) -> list[tuple[float, float]]:
     bounds.append(duration)
 
     bounds = sorted({round(b, 2) for b in bounds})
-    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+    parts = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    # খুব ছোট টুকরো (যেমন স্পিচ-গ্যাপে পড়ে ১ সেকেন্ড) প্রতিবেশীর সাথে জোড়া
+    merged: list[tuple[float, float]] = []
+    for st, en in parts:
+        if merged and ((en - st) < 8.0 or (merged[-1][1] - merged[-1][0]) < 8.0):
+            merged[-1] = (merged[-1][0], en)
+        else:
+            merged.append((st, en))
+    return merged
 
 
 def slice_script(script: str, c0: float, c1: float, duration: float) -> str:
@@ -685,7 +833,7 @@ def main() -> int:
             cleaned.append({"start": round(s, 3), "end": round(e, 3), "text": c["text"].strip()})
     cleaned = fix_overlaps(cleaned)
 
-    # ── গুণমান গেট: খারাপ টাইমস্ট্যাম্প হলে SRT লিখে চুপ করে যাবে না
+    # ── গুণমান গেট (মডেলের কাঁচা ফলের ওপর): খারাপ হলে SRT লিখে চুপ করে যাবে না
     span = max(0.1, sp_end - sp_start)
     coverage = ((cleaned[-1]["end"] - cleaned[0]["start"]) / span) if cleaned else 0.0
     order_ratio = 1.0
@@ -702,6 +850,24 @@ def main() -> int:
     if problems and STRICT:
         raise SystemExit("❌ গুণমান গেট ব্যর্থ:\n  - " + "\n  - ".join(problems)
                          + "\n  (STRICT=0 দিলে জোর করে লিখবে)")
+
+    # ── টেক্সট স্ক্রিপ্টে স্ন্যাপ (হুবহু বানান), টাইমিং মডেলের
+    snapped = False
+    if script:
+        before = len(cleaned)
+        cleaned = snap_to_script(cleaned, script, MAX_WORDS)
+        cleaned = fix_overlaps(cleaned)
+        snapped = True
+        log(f"snap      : {before} cues → {len(cleaned)} cues, text locked to script")
+
+    # ── চূড়ান্ত clamp
+    final = []
+    for c in cleaned:
+        st = max(0.0, min(c["start"], duration))
+        en = max(st + 0.15, min(c["end"], duration))
+        if en - st >= 0.12 and c["text"].strip():
+            final.append({"start": round(st, 3), "end": round(en, 3), "text": c["text"].strip()})
+    cleaned = fix_overlaps(final)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     srt_path = OUT_DIR / f"{OUT_NAME}.srt"
@@ -744,6 +910,7 @@ def main() -> int:
         if gaps:
             rep.append(f"max gap        : {max(gaps):.2f}s")
     rep.append(f"calibration    : {calib}")
+    rep.append(f"snapped        : {snapped}  (টেক্সট স্ক্রিপ্ট থেকে লক করা)")
     rep.append(f"coverage       : {coverage*100:.1f}%  (কথার কতটা জুড়ে আছে)")
     rep.append(f"text order     : {order_ratio*100:.1f}%  (স্ক্রিপ্টের সাথে মিল)")
     rep.append("")

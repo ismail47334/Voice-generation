@@ -1,0 +1,102 @@
+name: Whisper SRT Aligner (Bengali)
+
+# আসল অডিওর সাথে স্ক্রিপ্ট হুবহু অ্যালাইন করে নির্ভরযোগ্য SRT বানায়।
+# (Gemini-র টাইমস্ট্যাম্প ড্রিফটের বদলে faster-whisper word-timestamps + char-align)
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_path:
+        description: 'অডিও ফাইলের পাথ'
+        default: 'input/voice.mp3'
+        required: false
+      script_path:
+        description: 'হুবহু স্ক্রিপ্ট (ground truth)'
+        default: 'input/script.txt'
+        required: false
+      max_words:
+        description: 'প্রতি লাইনে সর্বোচ্চ শব্দ'
+        default: '4'
+        required: false
+      min_words:
+        description: 'প্রতি লাইনে সর্বনিম্ন শব্দ'
+        default: '2'
+        required: false
+      model:
+        description: 'Whisper মডেল (tiny|base|small|medium|large-v3)'
+        default: 'medium'
+        required: false
+      out_name:
+        description: 'আউটপুট নাম (output/<name>.srt)'
+        default: 'voice'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  align:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -1
+
+      - name: Install faster-whisper
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U faster-whisper
+
+      - name: Cache Whisper models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ github.event.inputs.model || 'medium' }}
+
+      - name: Show inputs
+        run: |
+          A="${{ github.event.inputs.audio_path || 'input/voice.mp3' }}"
+          S="${{ github.event.inputs.script_path || 'input/script.txt' }}"
+          ls -la "$(dirname "$A")" || true
+          ffprobe -v error -show_entries format=duration,size,format_name -of default=nw=1 "$A"
+          echo "script words: $(wc -w < "$S")"
+
+      - name: Align SRT
+        env:
+          AUDIO_PATH: ${{ github.event.inputs.audio_path || 'input/voice.mp3' }}
+          SCRIPT_PATH: ${{ github.event.inputs.script_path || 'input/script.txt' }}
+          MAX_WORDS: ${{ github.event.inputs.max_words || '4' }}
+          MIN_WORDS: ${{ github.event.inputs.min_words || '2' }}
+          WHISPER_MODEL: ${{ github.event.inputs.model || 'medium' }}
+          OUT_NAME: ${{ github.event.inputs.out_name || 'voice' }}
+        run: |
+          mkdir -p output
+          python scripts/align_srt.py
+
+      - name: Preview
+        if: always()
+        run: |
+          echo "--- output/ ---"; ls -la output || true
+          echo "--- first 60 lines ---"
+          head -60 "output/${{ github.event.inputs.out_name || 'voice' }}.srt" 2>/dev/null || echo none
+
+      - name: Upload SRT artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srt-whisper
+          path: output/
+          if-no-files-found: warn

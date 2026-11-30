@@ -30,6 +30,14 @@ on:
         description: 'আউটপুট নাম (output/<name>.srt)'
         default: 'voice'
         required: false
+      aligner:
+        description: 'aligner script'
+        default: 'scripts/align_srt2.py'
+        required: false
+      chunk:
+        description: 'chunk seconds (v2 only)'
+        default: '24'
+        required: false
 
 permissions:
   contents: read
@@ -82,9 +90,10 @@ jobs:
           MIN_WORDS: ${{ github.event.inputs.min_words || '2' }}
           WHISPER_MODEL: ${{ github.event.inputs.model || 'medium' }}
           OUT_NAME: ${{ github.event.inputs.out_name || 'voice' }}
+          CHUNK: ${{ github.event.inputs.chunk || '24' }}
         run: |
           mkdir -p output
-          python scripts/align_srt.py
+          python "${{ github.event.inputs.aligner || 'scripts/align_srt2.py' }}"
 
       - name: Preview
         if: always()

@@ -62,9 +62,15 @@ def main():
     t0 = time.time()
     config_path = hf_hub_download(OV_REPO, OV_CONFIG)
     ckpt_path = hf_hub_download(OV_REPO, OV_CKPT)
-    from openvoice.api import ToneColorConverter
+    from openvoice.api import OpenVoiceBaseClass, ToneColorConverter
 
-    converter = ToneColorConverter(config_path, device=DEVICE, enable_watermark=False)
+    # Upstream bug: ToneColorConverter.__init__ forwards enable_watermark to
+    # OpenVoiceBaseClass.__init__, which rejects it (TypeError). Construct the
+    # base part directly and disable the watermark model ourselves instead.
+    converter = object.__new__(ToneColorConverter)
+    OpenVoiceBaseClass.__init__(converter, config_path, device=DEVICE)
+    converter.watermark_model = None
+    converter.version = getattr(converter.hps, "_version_", "v1")
     converter.load_ckpt(ckpt_path)
     print(f"OpenVoice converter loaded in {time.time() - t0:.1f}s")
 

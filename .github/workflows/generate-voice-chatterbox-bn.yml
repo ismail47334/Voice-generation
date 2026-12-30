@@ -7,6 +7,22 @@ on:
         description: "বাংলা টেক্সট (যা পড়ে শোনাতে চান)"
         required: true
         type: string
+      pauses:
+        description: "বাক্য/খণ্ড ধরে pause সহ জেনারেট (দাঁড়ি-কমার বিরাম)"
+        required: true
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
+      grapheme_fix:
+        description: "kit grapheme repair (খ→ক); no = আসল embedding দিয়ে"
+        required: true
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
       speed:
         description: "স্পিড (1.0 = স্বাভাবিক, 1.25 = দ্রুত)"
         required: true
@@ -59,9 +75,15 @@ jobs:
 
       - name: Generate voice (Bangla Chatterbox zero-shot clone, CPU)
         run: |
+          PAUSES_FLAG="--pauses"
+          if [ "${{ inputs.pauses }}" = "no" ]; then PAUSES_FLAG="--no-pauses"; fi
+          GRAPHEME_FLAG="--grapheme-fix"
+          if [ "${{ inputs.grapheme_fix }}" = "no" ]; then GRAPHEME_FLAG="--no-grapheme-fix"; fi
           python -u generate_chatterbox_bn.py \
             --text-file input_text.txt \
             --ref-audio ref_audio/sample.wav \
+            "$PAUSES_FLAG" \
+            "$GRAPHEME_FLAG" \
             --speed "${{ inputs.speed }}" \
             --output "${{ inputs.output_name }}.wav"
 

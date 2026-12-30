@@ -19,8 +19,10 @@ import time
 
 HF888_REPO = "EMTIAZZ/bangladeshi-bangla-tts-chatterbox-888k"
 HFBB_REPO = "EMTIAZZ/banglabox-bangladeshi-bangla-tts"
+# NOTE: upstream recipe's min_new_tokens=150 is for full sentences; applied to
+# short clauses it forces over-long generations (mostly leading silence). Use 30.
 PARAMS = dict(temperature=0.3, exaggeration=0.5, cfg_weight=0.5,
-              repetition_penalty=1.2, min_new_tokens=150)
+              repetition_penalty=1.2, min_new_tokens=30)
 
 
 def main():
@@ -50,6 +52,7 @@ def main():
     units = split_units(text)
     print(f"text: {len(raw_text)} chars -> {len(text)} normalized chars, {len(units)} unit(s)")
 
+    import librosa
     import numpy as np
     import soundfile as sf
     from huggingface_hub import snapshot_download
@@ -101,6 +104,10 @@ def main():
         with torch.no_grad():
             wav = engine.generate(text=unit, audio_prompt_path=args.ref_audio, **PARAMS)
         wav = np.asarray(wav.squeeze().cpu().numpy(), dtype=np.float32).reshape(-1)
+        try:  # strip long leading/trailing silence the model sometimes generates
+            wav, _idx = librosa.effects.trim(wav, top_db=40)
+        except Exception as e:
+            print(f"WARNING: silence trim failed ({e}); keeping raw unit audio")
         wav = edge_fade(wav, sr)
         waves.append(wav)
         if i < len(units):

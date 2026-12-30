@@ -97,17 +97,34 @@ def main():
     sr = engine.sr
     print(f"888k engine loaded in {time.time() - t0:.1f}s @ {sr}Hz params={PARAMS}")
 
-    torch.manual_seed(42)
     waves = []
+    # 888k AR generation sometimes degenerates into long near-silent output for a
+    # unit (seed-dependent). Retry such units with a new seed / temperature.
+    attempt_params = [
+        dict(PARAMS),
+        dict(PARAMS, temperature=0.7, min_new_tokens=0),
+        dict(PARAMS, temperature=0.5, min_new_tokens=0),
+    ]
     for i, (unit, pause_after) in enumerate(units, 1):
         t0 = time.time()
-        with torch.no_grad():
-            wav = engine.generate(text=unit, audio_prompt_path=args.ref_audio, **PARAMS)
-        wav = np.asarray(wav.squeeze().cpu().numpy(), dtype=np.float32).reshape(-1)
-        try:  # strip long leading/trailing silence the model sometimes generates
-            wav, _idx = librosa.effects.trim(wav, top_db=40)
-        except Exception as e:
-            print(f"WARNING: silence trim failed ({e}); keeping raw unit audio")
+        wav = None
+        for attempt, params in enumerate(attempt_params):
+            torch.manual_seed(42 + i * 100 + attempt * 7)
+            with torch.no_grad():
+                raw = engine.generate(text=unit, audio_prompt_path=args.ref_audio, **params)
+            cand = np.asarray(raw.squeeze().cpu().numpy(), dtype=np.float32).reshape(-1)
+            try:  # strip long leading/trailing silence the model sometimes generates
+                cand, _idx = librosa.effects.trim(cand, top_db=40)
+            except Exception as e:
+                print(f"WARNING: silence trim failed ({e}); keeping raw unit audio")
+            dur = len(cand) / sr
+            rms = float(np.sqrt(np.mean(cand ** 2))) if len(cand) else 0.0
+            # Plausible Bengali pace: ~0.04-0.22 s/char, audible level.
+            ok = 0.04 * len(unit) <= dur <= 0.22 * len(unit) + 1.0 and rms >= 0.02
+            print(f"unit {i} attempt {attempt + 1}: {dur:.2f}s rms={rms:.3f} {'OK' if ok else 'degenerate, retrying'}")
+            wav = cand
+            if ok:
+                break
         wav = edge_fade(wav, sr)
         waves.append(wav)
         if i < len(units):

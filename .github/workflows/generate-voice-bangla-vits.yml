@@ -15,6 +15,14 @@ on:
         options:
           - "female"
           - "male"
+      convert:
+        description: "OpenVoice দিয়ে ref ভয়েসে কনভার্ট করবেন? (no = বেস ভয়েস শুধু)"
+        required: true
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
       speed:
         description: "স্পিড (1.0 = স্বাভাবিক, 1.25 = দ্রুত)"
         required: true
@@ -59,17 +67,23 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-bangla-vits.txt
+          # OpenVoice for the optional conversion stage (--no-deps: upstream pins conflict)
+          pip install --no-deps "git+https://github.com/myshell-ai/OpenVoice.git@74a1d147b17a8c3092dd5430504bd83ef6c7eb23"
 
       - name: Write input text to file
         env:
           INPUT_TEXT: ${{ inputs.text }}
         run: printf '%s' "$INPUT_TEXT" > input_text.txt
 
-      - name: Generate voice (Bangla VITS base, CPU)
+      - name: Generate voice (Bangla VITS base + optional OpenVoice conversion, CPU)
         run: |
+          CONVERT_FLAG="--convert"
+          if [ "${{ inputs.convert }}" = "no" ]; then CONVERT_FLAG="--no-convert"; fi
           python -u generate_bangla_vits.py \
             --text-file input_text.txt \
             --voice "${{ inputs.voice }}" \
+            "$CONVERT_FLAG" \
+            --ref-audio ref_audio/sample.wav \
             --speed "${{ inputs.speed }}" \
             --output "${{ inputs.output_name }}.wav"
 

@@ -23,6 +23,11 @@ on:
         options:
           - "yes"
           - "no"
+      tau:
+        description: "OpenVoice tau (noise scale; কম = পরিষ্কার সম্ভাবনা, ডিফল্ট 0.3)"
+        required: true
+        default: "0.3"
+        type: string
       speed:
         description: "স্পিড (1.0 = স্বাভাবিক, 1.25 = দ্রুত)"
         required: true
@@ -83,6 +88,7 @@ jobs:
             --text-file input_text.txt \
             --voice "${{ inputs.voice }}" \
             "$CONVERT_FLAG" \
+            --tau "${{ inputs.tau }}" \
             --ref-audio ref_audio/sample.wav \
             --speed "${{ inputs.speed }}" \
             --output "${{ inputs.output_name }}.wav"

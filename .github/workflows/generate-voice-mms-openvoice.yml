@@ -1,0 +1,75 @@
+name: Generate Bengali Voice (MMS + OpenVoice v2, CPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: "বাংলা টেক্সট (যা পড়ে শোনাতে চান)"
+        required: true
+        type: string
+      speed:
+        description: "স্পিড (1.0 = স্বাভাবিক)"
+        required: true
+        default: "1.0"
+        type: string
+      output_name:
+        description: "আউটপুট ফাইলের নাম (এক্সটেনশন ছাড়া)"
+        required: true
+        default: "output-mms-openvoice"
+        type: string
+
+jobs:
+  generate-voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (with pip cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-openvoice.txt
+
+      - name: Install system dependencies (FFmpeg)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg libsndfile1
+
+      - name: Restore Hugging Face model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-mms-openvoice-bengali-v1
+          restore-keys: |
+            hf-mms-openvoice-bengali-
+
+      - name: Install Python dependencies (CPU-only torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-openvoice.txt
+          # OpenVoice with --no-deps: upstream pins (numpy==1.22.0, librosa==0.9.1) conflict with the modern stack above
+          pip install --no-deps "git+https://github.com/myshell-ai/OpenVoice.git@74a1d147b17a8c3092dd5430504bd83ef6c7eb23"
+
+      - name: Write input text to file
+        env:
+          INPUT_TEXT: ${{ inputs.text }}
+        run: printf '%s' "$INPUT_TEXT" > input_text.txt
+
+      - name: Generate voice (MMS base + OpenVoice v2 conversion, CPU)
+        run: |
+          python -u generate_mms_openvoice.py \
+            --text-file input_text.txt \
+            --ref-audio ref_audio/sample.wav \
+            --speed "${{ inputs.speed }}" \
+            --output "${{ inputs.output_name }}.wav"
+
+      - name: Upload generated audio artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}
+          path: ${{ inputs.output_name }}.wav
+          retention-days: 7

@@ -33,3 +33,12 @@
 - সংখ্যা (ইংরেজি 0-9 বা বাংলা ০-৯) স্বয়ংক্রিয়ভাবে বাংলায় কথায় রূপান্তর হয় (যেমন `2026` → "দুই হাজার ছাব্বিশ"); emoji ও অপ্রয়োজনীয় সিম্বল বাদ দেওয়া হয়, কারণ মডেলটি character-level vocab ব্যবহার করে।
 - লম্বা টেক্সট একবারে জেনারেট না করে বাক্য ধরে (সর্বোচ্চ ১৫০ ক্যারেক্টার/chunk) জেনারেট করে শেষে 0.15 সেকেন্ড crossfade দিয়ে জোড়া দেওয়া হয়।
 - Locally চালাতে চাইলে: `pip install -r requirements.txt` করে `python generate.py --text-file YOUR_TEXT.txt --ref-audio ref_audio/sample.wav --ref-text "..." --output out.wav` (CPU-only, GPU লাগে না)।
+
+## বিকল্প পাইপলাইন — MMS-TTS-Ben + OpenVoice v2 (CPU, হালকা ও দ্রুত)
+
+F5-TTS OpenBible মডেলের আউটপুট অস্পষ্ট হলে এই পাইপলাইন ব্যবহার করুন:
+
+1. **facebook/mms-tts-ben** (Meta VITS) দিয়ে বাংলা টেক্সট থেকে পরিষ্কার বেস অডিও তৈরি হয়।
+2. **OpenVoice v2** ToneColorConverter সেই অডিওকে `ref_audio/sample.wav`-এর কণ্ঠে রূপান্তর করে।
+
+ব্যবহার: Actions ট্যাবে **Generate Bengali Voice (MMS + OpenVoice v2, CPU)** workflow → Run workflow → টেক্সট দিন → artifact থেকে wav (22.05kHz) ডাউনলোড করুন। নিজের ভয়েস চাইলে `ref_audio/sample.wav` বদলে নিজের ৫–১০ সেকেন্ডের পরিষ্কার ক্লিপ রাখুন (এই পাইপলাইনে ref_text লাগে না)। Dependencies আলাদা ফাইলে: `requirements-openvoice.txt` (OpenVoice upstream-এর পুরোনো pin গুলোর কারণে `--no-deps` দিয়ে install হয়)।

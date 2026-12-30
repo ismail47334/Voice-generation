@@ -8,10 +8,18 @@ on:
         required: true
         type: string
       speed:
-        description: "স্পিড (1.0 = স্বাভাবিক)"
+        description: "স্পিড (1.0 = স্বাভাবিক, 1.25 = দ্রুত)"
         required: true
         default: "1.0"
         type: string
+      convert:
+        description: "OpenVoice দিয়ে ref ভয়েসে কনভার্ট করবেন? (no = শুধু MMS বেস অডিও)"
+        required: true
+        default: "yes"
+        type: choice
+        options:
+          - "yes"
+          - "no"
       output_name:
         description: "আউটপুট ফাইলের নাম (এক্সটেনশন ছাড়া)"
         required: true
@@ -61,10 +69,13 @@ jobs:
 
       - name: Generate voice (MMS base + OpenVoice v2 conversion, CPU)
         run: |
+          CONVERT_FLAG="--convert"
+          if [ "${{ inputs.convert }}" = "no" ]; then CONVERT_FLAG="--no-convert"; fi
           python -u generate_mms_openvoice.py \
             --text-file input_text.txt \
             --ref-audio ref_audio/sample.wav \
             --speed "${{ inputs.speed }}" \
+            "$CONVERT_FLAG" \
             --output "${{ inputs.output_name }}.wav"
 
       - name: Upload generated audio artifact

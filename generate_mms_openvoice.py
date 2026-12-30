@@ -27,6 +27,8 @@ def main():
                         help="Target voice reference clip (5-10s clean Bengali)")
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--tau", type=float, default=0.3, help="Voice conversion strength (OpenVoice default 0.3)")
+    parser.add_argument("--convert", action=argparse.BooleanOptionalAction, default=True,
+                        help="Convert to ref voice with OpenVoice v2 (default on; --no-convert = MMS base only)")
     parser.add_argument("--output", default="output.wav")
     args = parser.parse_args()
 
@@ -58,35 +60,41 @@ def main():
     mms_model = VitsModel.from_pretrained(MMS_MODEL).to(DEVICE).eval()
     print(f"MMS model loaded in {time.time() - t0:.1f}s")
 
-    # --- Stage 2: OpenVoice v2 tone converter --------------------------------
-    t0 = time.time()
-    config_path = hf_hub_download(OV_REPO, OV_CONFIG)
-    ckpt_path = hf_hub_download(OV_REPO, OV_CKPT)
-    from openvoice.api import OpenVoiceBaseClass, ToneColorConverter
+    # --- Stage 2: OpenVoice v2 tone converter (skipped with --no-convert) ----
+    converter, target_se = None, None
+    if args.convert:
+        t0 = time.time()
+        config_path = hf_hub_download(OV_REPO, OV_CONFIG)
+        ckpt_path = hf_hub_download(OV_REPO, OV_CKPT)
+        from openvoice.api import OpenVoiceBaseClass, ToneColorConverter
 
-    # Upstream bug: ToneColorConverter.__init__ forwards enable_watermark to
-    # OpenVoiceBaseClass.__init__, which rejects it (TypeError). Construct the
-    # base part directly and disable the watermark model ourselves instead.
-    converter = object.__new__(ToneColorConverter)
-    OpenVoiceBaseClass.__init__(converter, config_path, device=DEVICE)
-    converter.watermark_model = None
-    converter.version = getattr(converter.hps, "_version_", "v1")
-    converter.load_ckpt(ckpt_path)
-    print(f"OpenVoice converter loaded in {time.time() - t0:.1f}s")
+        # Upstream bug: ToneColorConverter.__init__ forwards enable_watermark to
+        # OpenVoiceBaseClass.__init__, which rejects it (TypeError). Construct the
+        # base part directly and disable the watermark model ourselves instead.
+        converter = object.__new__(ToneColorConverter)
+        OpenVoiceBaseClass.__init__(converter, config_path, device=DEVICE)
+        converter.watermark_model = None
+        converter.version = getattr(converter.hps, "_version_", "v1")
+        converter.load_ckpt(ckpt_path)
+        print(f"OpenVoice converter loaded in {time.time() - t0:.1f}s")
 
-    t0 = time.time()
-    target_se = converter.extract_se([args.ref_audio])
-    print(f"target speaker embedding extracted in {time.time() - t0:.1f}s")
+        t0 = time.time()
+        target_se = converter.extract_se([args.ref_audio])
+        print(f"target speaker embedding extracted in {time.time() - t0:.1f}s")
+    else:
+        print("OpenVoice conversion disabled (--no-convert): output is raw MMS base audio")
 
     mms_sr = mms_model.config.sampling_rate
-    converted_waves, out_sr = [], 22050
+    length_scale = 1.0 / args.speed
+    print(f"MMS length_scale={length_scale:.3f} (speed={args.speed})")
+    converted_waves, out_sr = [], 22050 if args.convert else mms_sr
     with tempfile.TemporaryDirectory() as tmp:
         for i, chunk in enumerate(chunks, 1):
             t0 = time.time()
             inputs = tokenizer(chunk, return_tensors="pt")
             with torch.no_grad():
                 try:
-                    waveform = mms_model(**inputs, length_scale=1.0 / args.speed).waveform
+                    waveform = mms_model(**inputs, length_scale=length_scale).waveform
                 except TypeError:  # transformers build without length_scale support
                     waveform = mms_model(**inputs).waveform
             base_wav = os.path.join(tmp, f"base_{i}.wav")
@@ -94,18 +102,24 @@ def main():
             base_dur = waveform.shape[-1] / mms_sr
             t_mms = time.time() - t0
 
-            t0 = time.time()
-            source_se = converter.extract_se([base_wav])
-            conv_wav = os.path.join(tmp, f"conv_{i}.wav")
-            converter.convert(base_wav, source_se, target_se, conv_wav, tau=args.tau)
-            converted, out_sr = sf.read(conv_wav)
-            if converted.ndim > 1:
-                converted = converted[:, 0]
-            t_conv = time.time() - t0
+            if args.convert:
+                t0 = time.time()
+                source_se = converter.extract_se([base_wav])
+                conv_wav = os.path.join(tmp, f"conv_{i}.wav")
+                converter.convert(base_wav, source_se, target_se, conv_wav, tau=args.tau)
+                converted, out_sr = sf.read(conv_wav)
+                if converted.ndim > 1:
+                    converted = converted[:, 0]
+                t_conv = time.time() - t0
+                timing = f"MMS {t_mms:.1f}s, OpenVoice convert {t_conv:.1f}s"
+            else:
+                converted, _sr = sf.read(base_wav)
+                if converted.ndim > 1:
+                    converted = converted[:, 0]
+                timing = f"MMS {t_mms:.1f}s, no conversion"
 
             converted_waves.append(converted)
-            print(f"chunk {i}/{len(chunks)}: {len(chunk)} chars, base {base_dur:.2f}s @ {mms_sr}Hz "
-                  f"(MMS {t_mms:.1f}s, OpenVoice convert {t_conv:.1f}s)")
+            print(f"chunk {i}/{len(chunks)}: {len(chunk)} chars, base {base_dur:.2f}s @ {mms_sr}Hz ({timing})")
 
     final_wave = crossfade_join(converted_waves, out_sr, fade_seconds=0.1)
     out_dir = os.path.dirname(os.path.abspath(args.output))

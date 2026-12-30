@@ -50,6 +50,7 @@ def main():
     chunks = chunk_text(text)
     print(f"text: {len(raw_text)} chars -> {len(text)} normalized chars, {len(chunks)} chunk(s)")
 
+    import librosa
     import soundfile as sf
     from huggingface_hub import hf_hub_download
     from transformers import AutoTokenizer, VitsModel
@@ -85,21 +86,23 @@ def main():
         print("OpenVoice conversion disabled (--no-convert): output is raw MMS base audio")
 
     mms_sr = mms_model.config.sampling_rate
-    length_scale = 1.0 / args.speed
-    print(f"MMS length_scale={length_scale:.3f} (speed={args.speed})")
+    print(f"speed={args.speed} (applied via librosa time-stretch after MMS; VITS length_scale had no effect)")
     converted_waves, out_sr = [], 22050 if args.convert else mms_sr
     with tempfile.TemporaryDirectory() as tmp:
         for i, chunk in enumerate(chunks, 1):
             t0 = time.time()
             inputs = tokenizer(chunk, return_tensors="pt")
             with torch.no_grad():
-                try:
-                    waveform = mms_model(**inputs, length_scale=length_scale).waveform
-                except TypeError:  # transformers build without length_scale support
-                    waveform = mms_model(**inputs).waveform
+                waveform = mms_model(**inputs).waveform
+            audio_np = waveform[0].float().numpy()
+            # Trim leading/trailing silence, then tempo-adjust (pitch preserved).
+            # MMS-Ben speaks slowly (~100 wpm); length_scale does not affect VitsModel here.
+            audio_np, _idx = librosa.effects.trim(audio_np, top_db=40)
+            if args.speed != 1.0:
+                audio_np = librosa.effects.time_stretch(y=audio_np, rate=args.speed)
             base_wav = os.path.join(tmp, f"base_{i}.wav")
-            sf.write(base_wav, waveform.numpy().T, mms_sr)
-            base_dur = waveform.shape[-1] / mms_sr
+            sf.write(base_wav, audio_np, mms_sr)
+            base_dur = len(audio_np) / mms_sr
             t_mms = time.time() - t0
 
             if args.convert:

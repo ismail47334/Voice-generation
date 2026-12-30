@@ -1,20 +1,7 @@
-# IndicF5 - Bengali Voice Generation - 100% Working
-# Official install method from AI4Bharat
-torch==2.6.0
-torchaudio==2.6.0
-transformers==4.45.2
-accelerate
-soundfile
-librosa==0.11.0
-numpy
-scipy
-safetensors
-huggingface-hub
-einops
-x-transformers
-vocos
-pydub
-omegaconf
-hydra-core
-# Install IndicF5 directly from GitHub (official method)
-git+https://github.com/ai4bharat/IndicF5.git
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.6.0+cpu
+torchaudio==2.6.0+cpu
+f5-tts @ git+https://github.com/SWivid/F5-TTS.git@1.2.1
+huggingface_hub==0.34.0
+soundfile==0.13.1
+numpy==1.26.4

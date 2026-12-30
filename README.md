@@ -42,3 +42,7 @@ F5-TTS OpenBible মডেলের আউটপুট অস্পষ্ট হ
 2. **OpenVoice v2** ToneColorConverter সেই অডিওকে `ref_audio/sample.wav`-এর কণ্ঠে রূপান্তর করে।
 
 ব্যবহার: Actions ট্যাবে **Generate Bengali Voice (MMS + OpenVoice v2, CPU)** workflow → Run workflow → টেক্সট দিন → artifact থেকে wav (22.05kHz) ডাউনলোড করুন। নিজের ভয়েস চাইলে `ref_audio/sample.wav` বদলে নিজের ৫–১০ সেকেন্ডের পরিষ্কার ক্লিপ রাখুন (এই পাইপলাইনে ref_text লাগে না)। Dependencies আলাদা ফাইলে: `requirements-openvoice.txt` (OpenVoice upstream-এর পুরোনো pin গুলোর কারণে `--no-deps` দিয়ে install হয়)।
+
+## আরেকটি বেস অপশন — Bangladeshi Bangla VITS (female/male)
+
+`bangla-speech-processing/bangla_tts_female` ও `bangla_tts_male` (Coqui VITS, 22.05kHz) সরাসরি শুনে যাচাই করার জন্য আলাদা workflow আছে: Actions → **Generate Bengali Voice (Bangla VITS female/male, CPU)** → voice বেছে টেক্সট দিন। এই দুইটা নির্দিষ্ট বক্তার বেস ভয়েস (ক্রোনিং নয়);Dependencies: `requirements-bangla-vits.txt` (Coqui `TTS==0.22.0`)।

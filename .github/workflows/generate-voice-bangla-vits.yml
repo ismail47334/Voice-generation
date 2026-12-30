@@ -1,0 +1,81 @@
+name: Generate Bengali Voice (Bangla VITS female/male, CPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: "বাংলা টেক্সট (যা পড়ে শোনাতে চান)"
+        required: true
+        type: string
+      voice:
+        description: "বেস ভয়েস"
+        required: true
+        default: "female"
+        type: choice
+        options:
+          - "female"
+          - "male"
+      speed:
+        description: "স্পিড (1.0 = স্বাভাবিক, 1.25 = দ্রুত)"
+        required: true
+        default: "1.0"
+        type: string
+      output_name:
+        description: "আউটপুট ফাইলের নাম (এক্সটেনশন ছাড়া)"
+        required: true
+        default: "output-bangla-vits"
+        type: string
+
+jobs:
+  generate-voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (with pip cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-bangla-vits.txt
+
+      - name: Install system dependencies (FFmpeg)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg libsndfile1
+
+      - name: Restore Hugging Face model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-bangla-vits-v1
+          restore-keys: |
+            hf-bangla-vits-
+
+      - name: Install Python dependencies (Coqui TTS + CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-bangla-vits.txt
+
+      - name: Write input text to file
+        env:
+          INPUT_TEXT: ${{ inputs.text }}
+        run: printf '%s' "$INPUT_TEXT" > input_text.txt
+
+      - name: Generate voice (Bangla VITS base, CPU)
+        run: |
+          python -u generate_bangla_vits.py \
+            --text-file input_text.txt \
+            --voice "${{ inputs.voice }}" \
+            --speed "${{ inputs.speed }}" \
+            --output "${{ inputs.output_name }}.wav"
+
+      - name: Upload generated audio artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}
+          path: ${{ inputs.output_name }}.wav
+          retention-days: 7

@@ -20,6 +20,54 @@ OV_CKPT = "converter/checkpoint.pth"
 DEVICE = "cpu"
 
 
+def compress_silences(wave, sr, threshold=0.01, min_gap_s=0.20, keep_s=0.15):
+    """Shorten silent runs >= min_gap_s down to keep_s (MMS-Ben pauses excessively)."""
+    import numpy as np
+
+    wave = np.asarray(wave, dtype=np.float32).reshape(-1)
+    frame = max(1, int(sr * 0.01))  # 10ms frames
+    n_frames = len(wave) // frame
+    if n_frames == 0:
+        return wave
+    amp = np.abs(wave[: n_frames * frame].reshape(n_frames, frame)).max(axis=1)
+    silent = amp < threshold
+    min_gap_frames = int(min_gap_s * sr / frame)
+    keep_samples = int(keep_s * sr)
+    parts, i = [], 0
+    while i < n_frames:
+        j = i
+        while j < n_frames and silent[j] == silent[i]:
+            j += 1
+        if silent[i] and (j - i) >= min_gap_frames:
+            parts.append(wave[i * frame: i * frame + keep_samples])
+        else:
+            parts.append(wave[i * frame: j * frame])
+        i = j
+    parts.append(wave[n_frames * frame:])
+    return np.concatenate(parts) if parts else wave
+
+
+def tempo_stretch_file(wav_path, speed):
+    """Pitch-preserved tempo change via ffmpeg atempo (WSOLA), applied last."""
+    import subprocess
+
+    filters, rate = [], float(speed)
+    while rate > 2.0:
+        filters.append(2.0)
+        rate /= 2.0
+    while rate < 0.5:
+        filters.append(0.5)
+        rate *= 2.0
+    filters.append(rate)
+    filter_expr = ",".join(f"atempo={f:.4f}" for f in filters)
+    tmp = wav_path + ".stretched.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", wav_path, "-filter:a", filter_expr, tmp],
+        check=True, capture_output=True, text=True,
+    )
+    os.replace(tmp, wav_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description="MMS-TTS-Ben + OpenVoice v2 Bengali voice clone (CPU)")
     parser.add_argument("--text-file", required=True, help="File with Bengali text to synthesize")
@@ -86,7 +134,7 @@ def main():
         print("OpenVoice conversion disabled (--no-convert): output is raw MMS base audio")
 
     mms_sr = mms_model.config.sampling_rate
-    print(f"speed={args.speed} (applied via librosa time-stretch after MMS; VITS length_scale had no effect)")
+    print(f"speed={args.speed} (applied last via ffmpeg atempo, after conversion)")
     converted_waves, out_sr = [], 22050 if args.convert else mms_sr
     with tempfile.TemporaryDirectory() as tmp:
         for i, chunk in enumerate(chunks, 1):
@@ -95,11 +143,9 @@ def main():
             with torch.no_grad():
                 waveform = mms_model(**inputs).waveform
             audio_np = waveform[0].float().numpy()
-            # Trim leading/trailing silence, then tempo-adjust (pitch preserved).
-            # MMS-Ben speaks slowly (~100 wpm); length_scale does not affect VitsModel here.
+            # Trim leading/trailing silence only. Tempo is adjusted AFTER voice
+            # conversion (stretching the base audibly degraded OpenVoice conversion).
             audio_np, _idx = librosa.effects.trim(audio_np, top_db=40)
-            if args.speed != 1.0:
-                audio_np = librosa.effects.time_stretch(y=audio_np, rate=args.speed)
             base_wav = os.path.join(tmp, f"base_{i}.wav")
             sf.write(base_wav, audio_np, mms_sr)
             base_dur = len(audio_np) / mms_sr
@@ -125,9 +171,19 @@ def main():
             print(f"chunk {i}/{len(chunks)}: {len(chunk)} chars, base {base_dur:.2f}s @ {mms_sr}Hz ({timing})")
 
     final_wave = crossfade_join(converted_waves, out_sr, fade_seconds=0.1)
+    before = len(final_wave) / out_sr
+    final_wave = compress_silences(final_wave, out_sr)
+    print(f"silence compression: {before:.2f}s -> {len(final_wave) / out_sr:.2f}s")
+
     out_dir = os.path.dirname(os.path.abspath(args.output))
     os.makedirs(out_dir, exist_ok=True)
     sf.write(args.output, final_wave, out_sr)
+    if args.speed != 1.0:
+        try:
+            tempo_stretch_file(os.path.abspath(args.output), args.speed)
+            print(f"tempo stretched x{args.speed} via ffmpeg atempo")
+        except Exception as e:
+            print(f"WARNING: tempo stretch failed ({e}); keeping original speed")
     print(f"SUCCESS: {args.output} ({len(final_wave) / out_sr:.2f}s @ {out_sr}Hz, "
           f"total {time.time() - start:.1f}s)")
 

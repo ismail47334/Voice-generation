@@ -4,4 +4,4 @@ torchaudio==2.6.0+cpu
 f5-tts @ git+https://github.com/SWivid/F5-TTS.git@1.2.1
 huggingface_hub==0.34.0
 soundfile==0.13.1
-numpy==1.26.4
+numpy==2.2.6

@@ -19,4 +19,5 @@ transformers==4.46.3
 huggingface_hub==0.34.0
 bnnumerizer
 bnunicodenormalizer
-perth
+resemble-perth==1.0.1
+pydub>=0.25.1
